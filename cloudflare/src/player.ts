@@ -1066,7 +1066,7 @@ export const PLAYER_HTML = `<!doctype html>
         b.classList.toggle("on", b.getAttribute("data-root") === p.root);
       });
     }
-    if (els.path) els.path.textContent = p.path ? (p.root + " / " + p.path.replace(/\//g, " / ")) : p.root;
+    if (els.path) els.path.textContent = p.path ? (p.root + " / " + p.path.split("/").join(" / ")) : p.root;
     syncFileSel();
     syncFilePaste();
     sendFileJson({ type: "file", action: "list", root: filePanes.a.root, path: filePanes.a.path });
@@ -1233,7 +1233,7 @@ export const PLAYER_HTML = `<!doctype html>
       if (!ev.dataTransfer) return;
       var payload = fileDragPayload(f.name);
       try { ev.dataTransfer.setData(FILE_DRAG, JSON.stringify(payload)); } catch (e) { /* ignore */ }
-      try { ev.dataTransfer.setData("text/plain", (payload.names || []).join("\n")); } catch (e2) { /* ignore */ }
+      try { ev.dataTransfer.setData("text/plain", (payload.names || []).join(String.fromCharCode(10))); } catch (e2) { /* ignore */ }
       ev.dataTransfer.effectAllowed = "copyMove";
       li.classList.add("dragging");
     });
@@ -1360,7 +1360,7 @@ export const PLAYER_HTML = `<!doctype html>
         b.classList.toggle("on", b.getAttribute("data-root") === p.root);
       });
     }
-    if (els.path) els.path.textContent = p.path ? (p.root + " / " + p.path.replace(/\//g, " / ")) : p.root;
+    if (els.path) els.path.textContent = p.path ? (p.root + " / " + p.path.split("/").join(" / ")) : p.root;
     var ul = els.list;
     if (!ul) return;
     ul.innerHTML = "";

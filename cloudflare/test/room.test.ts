@@ -2,6 +2,7 @@ import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { isPublicEdge, tokenOk } from "../src/index";
 import { isKeyframeFragment, sha256hex, videoTrackIds, type Env } from "../src/room";
+import { PLAYER_HTML } from "../src/player";
 
 async function openPublish(room?: string): Promise<WebSocket> {
   const u = new URL("https://example.com/publish");
@@ -1052,5 +1053,16 @@ describe("StreamRoom", () => {
     const videoKey = new Uint8Array([2, ...box("moof", [...box("mfhd", be(1)), ...traf(1, sync)])]);
     expect(isKeyframeFragment(videoKey, [1])).toBe(true);
     expect(videoTrackIds(new Uint8Array([1, 2, 3]))).toEqual([]);
+  });
+});
+
+describe("player page", () => {
+  it("inline script parses as JavaScript", () => {
+    // Regression: /\//g inside the template literal lost its backslash,
+    // served as ///g (a comment), and the whole player died with a
+    // SyntaxError, so Unlock submitted the form and reloaded the gate.
+    const m = PLAYER_HTML.match(/<script>([\s\S]*?)<\/script>/);
+    expect(m).toBeTruthy();
+    expect(() => new Function(m![1])).not.toThrow();
   });
 });
