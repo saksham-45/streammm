@@ -83,6 +83,21 @@ npx wrangler secret put DEEPSEEK_API_KEY
 
 Until then the APIs return `503` with setup instructions. The origin already publishes a JPEG snapshot (`type 4`) about every 8 seconds while capturing. Viewers never receive those snapshots — they stay in the Durable Object for the model.
 
+## One-command deploy
+
+```bash
+./deploy.sh            # config + Worker deploy + origin build and start
+./deploy.sh --worker   # Worker only
+./deploy.sh --origin   # origin only
+./deploy.sh --dry-run  # print the plan, change nothing
+```
+
+The script creates or reuses `config.json` (mode 600, existing stream key
+preserved, viewer password stored as a hash, default `8858`, override with
+`STREAM_PASSWORD=...`), logs in to Cloudflare if needed, deploys the Worker
+with `EDGE_PUBLIC=on` and the stream key, saves the publish/watch URLs on
+first run, then builds and starts the origin.
+
 ## Cloudflare deploy
 
 ```bash
