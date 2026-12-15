@@ -132,10 +132,13 @@ export async function completeVision(
       "Content-Type": "application/json",
     },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(20_000),
   });
   const text = await res.text();
   if (!res.ok) {
-    throw new Error(`deepseek ${res.status}: ${text.slice(0, 300)}`);
+    // Detail stays server-side; viewers get a generic failure.
+    console.error(JSON.stringify({ message: "vision upstream", status: res.status, body: text.slice(0, 300) }));
+    throw new Error("vision model unavailable");
   }
   const data = JSON.parse(text) as {
     choices?: { message?: { content?: string } }[];

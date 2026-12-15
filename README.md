@@ -36,7 +36,7 @@ Killing the process is not enough — `KeepAlive` will restart it. Logs: `logs/o
 |---------|--------|
 | Encoder | H.264 (`ffmpeg`), High profile, no B-frames |
 | Bitrate | 20 Mbps CBR, 0.5 s VBV (up to 50 Mbps in Settings). Watch and host headers have a **Quality / Balanced / Speed** picker that retunes bitrate and scale on the live encode (Speed is 4 Mbps at 0.5×). |
-| GOP | 15 frames (~0.5 s join / live edge) |
+| GOP | 15 frames (~0.5 s keyframe interval). Fragments are 100 ms, decoupled from GOP, so structural latency is one fragment, not one GOP. Late joiners replay init + the cached GOP and decode immediately; a viewer that falls behind resyncs at the next keyframe instead of playing stale video. |
 | Size | cap **3840×4320**, **never upscale**, lanczos only if the display is larger |
 | Displays | Settings picker + clickable **all-monitors map**: live thumbnail of the captured screen (animation-frame paint), and ~15 fps JPEG previews of the others from a persistent ffmpeg per inactive display; `Capture screen N` maps to `CGGetActiveDisplayList()[N]` so clicks hit the captured screen |
 | fps | 30 |
@@ -46,14 +46,14 @@ Killing the process is not enough — `KeepAlive` will restart it. Logs: `logs/o
 
 1. Keep the origin running on the capture machine.
 2. Deploy the Worker (below).
-3. Set origin `cloudflare.publish_url` / `watch_url` (or the Settings fields in the UI). The **publish** URL still includes `STREAM_TOKEN` (that is the stream-key secret; do not put it on the public watch page).
+3. Set origin `cloudflare.publish_url` / `watch_url` (or the Settings fields in the UI). The origin sends `STREAM_TOKEN` as an `Authorization: Bearer` header on the publish socket; the key never travels in a URL. A legacy `?token=` in a saved publish URL is stripped and used as the header value.
 4. Share the Worker homepage with **no token in the URL**:
 
 ```
 https://<your-worker>.workers.dev/
 ```
 
-The host UI (`http://127.0.0.1:8080`) shows a live **6-digit PIN** (about 5 minutes; regenerate from Settings / `POST /api/otp`). The remote person types that PIN on the Worker page or localhost login overlay. Redeem issues a short-lived `streamaid_session` cookie. Wrong PINs are 401 and rate-limited.
+The host UI (`http://127.0.0.1:8080`) shows a live **6-digit PIN** (about 5 minutes; regenerate from Settings / `POST /api/otp`). The remote person types that PIN on the Worker page or localhost login overlay. Redeem issues a 4-hour `streamaid_session` cookie (HttpOnly, SameSite=Strict, Secure on the Worker; the token is never in a response body or URL). Wrong PINs are 401 and rate-limited per IP. The PIN verifier sent to the Worker is HMAC-SHA256 keyed by `STREAM_TOKEN`, so a leaked verifier cannot be brute-forced over the PIN space.
 
 **Allow unattended access** (Settings) reveals a persistent password. After the PIN expires, watchers join with that password on the same unlock field (`POST /api/otp/redeem` `{ "pin": "…" }`). The origin stores only a SHA-256 hash; GET `/api/config` reports `access.password_set` and never the hash. Uncheck to disable. Unattended access, keep-awake, or remote control also reveals **Wake-on-LAN**: this Mac's MAC address, a **Copy MAC** button, and a **Send wake packet** button (`POST /api/wol` `{ "mac": "aa:bb:…" }`) that broadcasts a magic packet on the LAN. A sleeping origin cannot send that packet itself — copy the MAC and send it from another device on the network. The watch page also gets a **Copy MAC** control from host flags (persisted in the Worker) so you still have the address when the publisher is down. When the origin is not publishing, the watch page shows **host offline** (the viewer socket stays up on the Worker) and reveals a Wake-on-LAN hint with that Copy MAC. A sleeping origin cannot send the packet itself — the browser and Worker cannot UDP-broadcast. Firmware Wake-on-LAN must be on; a closed MacBook lid often will not wake.
 
@@ -98,13 +98,19 @@ Then on the origin (UI Settings, or `POST /api/config`):
 ```json
 {
   "cloudflare": {
-    "publish_url": "wss://<your-worker>.workers.dev/publish?token=<STREAM_TOKEN>",
+    "publish_url": "wss://<your-worker>.workers.dev/publish",
     "watch_url": "wss://<your-worker>.workers.dev/watch"
   }
 }
 ```
 
 Restart the origin after changing publish URL if it was already connected.
+
+`EDGE_PUBLIC` defaults to `off` in `wrangler.jsonc` (kill switch: every
+path except `/health` returns 503). Set it to `on` when ready. Deploy
+the Worker and restart the origin together: the Worker accepts publisher
+auth by header only and HMAC PIN verifiers, and the origin sends both.
+See `AUDIT.md` for the full audit, deploy order, and residual risks.
 
 Optional: `cloudflare/cloudflared.yml` if you want the **UI** on a tunnel hostname. Do not send HTTP `/stream.mp4` through the tunnel.
 
@@ -116,7 +122,7 @@ Optional: `cloudflare/cloudflared.yml` if you want the **UI** on a tunnel hostna
 | `GET /stream.mp4` | LAN fallback, `Transfer-Encoding: chunked` (buffered on Tunnel) |
 | `GET /stream.mjpeg` | MJPEG compatibility |
 
-Player live-edge is ~0.45 s with `playbackRate` catch-up. It appends by type byte, not by sniffing `ftyp` in a TCP chunk.
+Player live-edge target is 0.7 s with tiered `playbackRate` catch-up, a hard seek past 3 s of lead, a 250 ms stall watchdog, and SourceBuffer eviction behind the playhead. It appends by type byte, not by sniffing `ftyp` in a TCP chunk, gates fragments on init, and acks fragments so the relay can drop a lagging viewer to the next keyframe.
 
 ## API (origin)
 
@@ -139,7 +145,7 @@ GET  /api/events      SSE
 GET  /api/capture-devices
 ```
 
-Host token: `Authorization: Bearer`, `?token=`, or `streamaid_token` cookie (config, PIN mint). Viewer session: `streamaid_session` cookie or `?session=` (watch + computer-use). Empty token keeps open local-dev mode.
+Host token: `Authorization: Bearer` or `streamaid_token` cookie (config, PIN mint). Viewer session: `streamaid_session` cookie. Empty token keeps open local-dev mode on loopback only; binding a non-loopback address with an empty token refuses to start, and a Host-header allowlist blocks DNS rebinding. `GET /api/config` never returns the host token, LLM API key, or publish-URL token.
 
 ## Screen analysis (Cloudflare Worker)
 

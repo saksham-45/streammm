@@ -8,7 +8,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 
 pub const PIN_TTL: Duration = Duration::from_secs(300);
-pub const SESSION_TTL: Duration = Duration::from_secs(86_400);
+/// 4 hours: long enough for a watch session, short enough that a leaked
+/// session does not outlive the evening. Was 24 hours.
+pub const SESSION_TTL: Duration = Duration::from_secs(4 * 3600);
+pub const MAX_SESSIONS: usize = 64;
 pub const FAIL_LIMIT: u32 = 5;
 pub const LOCKOUT: Duration = Duration::from_secs(30);
 
@@ -101,15 +104,40 @@ pub fn hash_eq(a: &str, b: &str) -> bool {
 
 fn random_bytes(n: usize) -> Vec<u8> {
     let mut buf = vec![0u8; n];
-    let _ = getrandom::getrandom(&mut buf);
+    // An RNG failure must never silently mint PIN 000000 or a zero token.
+    getrandom::getrandom(&mut buf).expect("system RNG unavailable");
     buf
 }
 
 pub fn random_pin() -> String {
     let mut b = [0u8; 4];
-    let _ = getrandom::getrandom(&mut b);
-    let n = u32::from_le_bytes(b) % 1_000_000;
-    format!("{n:06}")
+    getrandom::getrandom(&mut b).expect("system RNG unavailable");
+    // Rejection sampling: modulo bias over 1e6 values is tiny but free to avoid.
+    let n = u32::from_le_bytes(b);
+    if n >= 4_294_000_000 {
+        return random_pin();
+    }
+    format!("{:06}", n % 1_000_000)
+}
+
+/// HMAC-SHA256 hex. The PIN verifier sent to the Worker is HMAC keyed by
+/// STREAM_TOKEN, so a leaked verifier cannot be brute-forced offline
+/// over the 1e6 PIN space without the stream key.
+pub fn hmac_sha256_hex(key: &str, msg: &str) -> String {
+    let mut k = key.as_bytes().to_vec();
+    if k.len() > 64 {
+        k = Sha256::digest(&k).to_vec();
+    }
+    k.resize(64, 0);
+    let ipad: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
+    let opad: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
+    let mut inner = Sha256::new();
+    inner.update(&ipad);
+    inner.update(msg.as_bytes());
+    let mut outer = Sha256::new();
+    outer.update(&opad);
+    outer.update(inner.finalize());
+    hex_encode(&outer.finalize())
 }
 
 fn random_session_token() -> String {
@@ -237,8 +265,31 @@ impl OtpGate {
         let token = random_session_token();
         let hash = sha256_hex(&token);
         let exp = now + SESSION_TTL;
-        self.inner.lock().sessions.insert(hash.clone(), exp);
+        {
+            let mut g = self.inner.lock();
+            g.sessions.retain(|_, e| *e > now);
+            while g.sessions.len() >= MAX_SESSIONS {
+                // Evict the session closest to expiry.
+                let oldest = g
+                    .sessions
+                    .iter()
+                    .min_by_key(|(_, e)| **e)
+                    .map(|(h, _)| h.clone());
+                match oldest {
+                    Some(h) => {
+                        g.sessions.remove(&h);
+                    }
+                    None => break,
+                }
+            }
+            g.sessions.insert(hash.clone(), exp);
+        }
         Ok(Session { token, hash, exp })
+    }
+
+    /// Revoke every viewer session (password change, control disabled).
+    pub fn revoke_all_sessions(&self) {
+        self.inner.lock().sessions.clear();
     }
 
     pub fn session_ok(&self, token: &str) -> bool {
@@ -309,7 +360,11 @@ mod tests {
         let clock = FakeClock::new();
         let g = OtpGate::new(clock.clone());
         let st = g.mint();
-        let wrong = if st.pin.ends_with('0') { "000001" } else { "000000" };
+        let wrong = if st.pin.ends_with('0') {
+            "000001"
+        } else {
+            "000000"
+        };
         for _ in 0..FAIL_LIMIT {
             assert_eq!(g.redeem(wrong).unwrap_err(), RedeemError::Unauthorized);
         }
@@ -342,15 +397,15 @@ mod tests {
     }
 
     #[test]
-    fn session_lasts_almost_a_day_after_redeem() {
+    fn session_lasts_four_hours_after_redeem() {
         let clock = FakeClock::new();
         let g = OtpGate::new(clock.clone());
         let st = g.mint();
         let sess = g.redeem(&st.pin).unwrap();
-        clock.advance(Duration::from_secs(23 * 3600));
+        clock.advance(Duration::from_secs(3 * 3600));
         assert!(
             g.session_ok(&sess.token),
-            "redeemed PIN session must still be valid ~23h later"
+            "redeemed PIN session must still be valid 3h later"
         );
         clock.advance(Duration::from_secs(2 * 3600));
         assert!(!g.session_ok(&sess.token));

@@ -17,12 +17,15 @@ export interface Env {
   STREAM_ROOM: DurableObjectNamespace;
   STREAM_TOKEN?: string;
   EDGE_PUBLIC?: string;
+  ALLOW_TEST_ROOMS?: string;
   DEEPSEEK_API_KEY?: string;
   DEEPSEEK_BASE_URL?: string;
   DEEPSEEK_MODEL?: string;
 }
 
-type Attachment = { role: ConnRole; session?: string };
+// Attachment persists across hibernation: store the session hash and
+// expiry, never the raw bearer token.
+type Attachment = { role: ConnRole; sessionHash?: string; exp?: number };
 
 const CLOSE_REPLACED = 4000;
 const TYPE_INIT = 1;
@@ -30,11 +33,131 @@ const TYPE_FRAG = 2;
 const TYPE_SNAP = 4;
 const FAIL_LIMIT = 5;
 const LOCKOUT_MS = 30_000;
-const SESSION_TTL_MS = 86_400_000;
+const SESSION_TTL_MS = 4 * 3600_000;
+const MAX_SESSIONS = 64;
+const MAX_VIEWERS = 16;
+const GOP_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+// Ack-based flow control (Cloudflare server sockets expose no
+// bufferedAmount): a viewer more than this far behind is dropped to the
+// next keyframe instead of queueing unbounded stale video in the DO.
+const LAG_MAX_FRAGS = 40; // about 4 s at 100 ms fragments
+const LAG_MAX_BYTES = 8 * 1024 * 1024;
+const LAG_RESUME_FRAGS = 10;
+const MAX_VIEWER_MSG = 256 * 1024;
+const MAX_PUBLISHER_MSG = 2 * 1024 * 1024;
 
 export async function sha256hex(s: string): Promise<string> {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function be32(b: Uint8Array, at: number): number {
+  return ((b[at] << 24) | (b[at + 1] << 16) | (b[at + 2] << 8) | b[at + 3]) >>> 0;
+}
+
+function walkBoxes(
+  b: Uint8Array,
+  start: number,
+  end: number,
+  f: (typ: string, s: number, e: number) => void,
+): void {
+  let pos = start;
+  while (pos + 8 <= end && pos + 8 <= b.length) {
+    const size = be32(b, pos);
+    if (size < 8 || pos + size > end) return;
+    const typ = String.fromCharCode(b[pos + 4], b[pos + 5], b[pos + 6], b[pos + 7]);
+    f(typ, pos, pos + size);
+    pos += size;
+  }
+}
+
+/** Track IDs whose hdlr handler is `vide`, from an init segment. */
+export function videoTrackIds(init: Uint8Array): number[] {
+  const ids: number[] = [];
+  walkBoxes(init, 0, init.length, (typ, s, e) => {
+    if (typ !== "moov") return;
+    walkBoxes(init, s + 8, e, (typ, s, e) => {
+      if (typ !== "trak") return;
+      let trackId: number | null = null;
+      let isVideo = false;
+      walkBoxes(init, s + 8, e, (typ, s, e) => {
+        if (typ === "tkhd" && e - s >= 24) {
+          const at = init[s + 8] === 1 ? s + 8 + 4 + 16 : s + 8 + 4 + 8;
+          trackId = be32(init, at);
+        }
+        if (typ === "mdia") {
+          walkBoxes(init, s + 8, e, (typ, s, e) => {
+            if (
+              typ === "hdlr" &&
+              e - s >= 20 &&
+              String.fromCharCode(init[s + 16], init[s + 17], init[s + 18], init[s + 19]) ===
+                "vide"
+            ) {
+              isVideo = true;
+            }
+          });
+        }
+      });
+      if (isVideo && trackId !== null) ids.push(trackId);
+    });
+  });
+  return ids;
+}
+
+/**
+ * True when the fragment's first video sample is a sync sample (IDR),
+ * from tfhd default_sample_flags / trun first_sample_flags. Audio trafs
+ * are ignored via `videoTracks` (their samples are always sync).
+ * `frag` includes the 1-byte type envelope.
+ */
+export function isKeyframeFragment(frag: Uint8Array, videoTracks: number[]): boolean {
+  let key = false;
+  walkBoxes(frag, 1, frag.length, (typ, s, e) => {
+    if (typ !== "moof") return;
+    walkBoxes(frag, s + 8, e, (typ, s, e) => {
+      if (typ !== "traf") return;
+      let trackId: number | null = null;
+      let defaultFlags: number | null = null;
+      let firstFlags: number | null = null;
+      walkBoxes(frag, s + 8, e, (typ, s, e) => {
+        if (typ === "tfhd" && e - s >= 16) {
+          const flags = be32(frag, s + 8) & 0xffffff;
+          trackId = be32(frag, s + 12);
+          let at = s + 16;
+          if (flags & 0x000001) at += 8;
+          if (flags & 0x000002) at += 4;
+          if (flags & 0x000008) at += 4;
+          if (flags & 0x000010) at += 4;
+          if (flags & 0x000020) defaultFlags = be32(frag, at);
+        }
+        if (typ === "trun" && e - s >= 16) {
+          const flags = be32(frag, s + 8) & 0xffffff;
+          let at = s + 16;
+          if (flags & 0x000001) at += 4;
+          if (flags & 0x000004) firstFlags = be32(frag, at);
+        }
+      });
+      const isVideo =
+        videoTracks.length === 0 || (trackId !== null && videoTracks.includes(trackId));
+      if (!isVideo) return;
+      const sf = firstFlags ?? defaultFlags;
+      if (sf !== null && ((sf >> 24) & 0x3) === 2 && ((sf >> 16) & 0x1) === 0) key = true;
+    });
+  });
+  return key;
+}
+
+async function hmacHex(key: string, msg: string): Promise<string> {
+  const enc = new TextEncoder();
+  const k = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(key),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign("HMAC", k, enc.encode(msg));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 function cleanMacs(raw: unknown): string[] {
@@ -112,12 +235,13 @@ function cleanRel(raw: string): string {
 }
 
 function corsHeaders(): Record<string, string> {
+  // Same-origin only: the player is served by this Worker, so no CORS
+  // grant is needed and none is given to arbitrary websites.
   return {
     "content-type": "application/json",
     "cache-control": "no-store",
-    "access-control-allow-origin": "*",
-    "access-control-allow-headers": "Authorization, Content-Type",
-    "access-control-allow-methods": "GET, POST, OPTIONS",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
   };
 }
 
@@ -131,10 +255,13 @@ async function drain(request: Request): Promise<void> {
 
 async function readJsonObject(
   request: Request,
+  maxBytes = 16 * 1024,
 ): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; error: string }> {
   let raw: unknown;
   try {
-    raw = await request.json();
+    const text = await request.text();
+    if (text.length > maxBytes) return { ok: false, error: "body too large" };
+    raw = JSON.parse(text);
   } catch {
     return { ok: false, error: "invalid JSON body" };
   }
@@ -169,9 +296,30 @@ function requiredString(obj: Record<string, unknown>, field: string): string | {
   return s;
 }
 
+type ViewerState = {
+  sentFrags: number;
+  sentBytes: number;
+  baseFrags: number | null;
+  baseBytes: number | null;
+  ackFrags: number;
+  ackBytes: number;
+  needKeyframe: boolean;
+  rate: Map<string, { n: number; reset: number }>;
+};
+
 export class StreamRoom extends DurableObject<Env> {
   private lastInit: ArrayBuffer | null = null;
-  private lastFrag: ArrayBuffer | null = null;
+  private gop: ArrayBuffer[] = [];
+  private gopBytes = 0;
+  private videoTracks: number[] = [];
+  private awaitingFirstFrag = false;
+  private viewers = new Map<WebSocket, ViewerState>();
+  private pinHmac = "";
+  private unattendedHmac = "";
+  private ipFails = new Map<string, { n: number; lockUntil: number }>();
+  private askAt = new Map<string, number[]>();
+  private asking = false;
+  private lastQualityAt = 0;
   private lastSnap: Uint8Array | null = null;
   private lastAnalysis: Analysis | null = null;
   private history: Analysis[] = [];
@@ -218,44 +366,64 @@ export class StreamRoom extends DurableObject<Env> {
       return new Response("Expected WebSocket", { status: 426 });
     }
     const role: ConnRole = url.pathname.endsWith("/publish") ? "publisher" : "viewer";
+    let sessionHash = "";
+    let sessionExp = 0;
     if (role === "viewer") {
+      if (this.ctx.getWebSockets("viewer").length >= MAX_VIEWERS) {
+        return Response.json({ error: "too many viewers" }, { status: 503, headers: corsHeaders() });
+      }
       const sess = requestSession(request, url);
-      if (!(await this.sessionOk(sess))) {
+      const ok = await this.sessionOk(sess);
+      if (!ok) {
         return Response.json({ error: "unauthorized" }, { status: 401, headers: corsHeaders() });
       }
-    }
-    const pair = new WebSocketPair();
-    const [client, server] = Object.values(pair);
-    this.ctx.acceptWebSocket(server);
-    const session = role === "viewer" ? requestSession(request, url) : undefined;
-    server.serializeAttachment({ role, session } satisfies Attachment);
-
-    if (role === "publisher") {
-      for (const ws of this.ctx.getWebSockets()) {
-        if (ws === server) continue;
-        const att = ws.deserializeAttachment() as Attachment | null;
-        if (att?.role === "publisher") {
-          try {
-            ws.close(CLOSE_REPLACED, "replaced");
-          } catch {
-            /* ignore */
-          }
-        }
-      }
-      await this.hydrateAuth();
-      this.broadcastViewers(this.flagsJson());
+      sessionHash = await sha256hex(sess);
+      sessionExp = this.sessions.get(sessionHash) ?? 0;
     } else {
       await this.hydrateAuth();
-      if (this.lastInit) {
+    }
+    // No await between accept and the init+GOP seed below: a fragment
+    // fanned out in between would reach the viewer before its init.
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    this.ctx.acceptWebSocket(server, [role]);
+    server.serializeAttachment(
+      role === "viewer"
+        ? ({ role, sessionHash, exp: sessionExp } satisfies Attachment)
+        : ({ role } satisfies Attachment),
+    );
+
+    if (role === "publisher") {
+      for (const ws of this.ctx.getWebSockets("publisher")) {
+        if (ws === server) continue;
         try {
-          server.send(this.lastInit);
+          ws.close(CLOSE_REPLACED, "replaced");
         } catch {
           /* ignore */
         }
       }
-      if (this.lastFrag) {
+      this.broadcastViewers(this.flagsJson());
+    } else {
+      this.viewers.set(server, {
+        sentFrags: 0,
+        sentBytes: 0,
+        baseFrags: null,
+        baseBytes: null,
+        ackFrags: 0,
+        ackBytes: 0,
+        needKeyframe: false,
+        rate: new Map(),
+      });
+      if (this.lastInit) {
         try {
-          server.send(this.lastFrag);
+          server.send(this.lastInit);
+          for (const frag of this.gop) server.send(frag);
+          const st = this.viewers.get(server);
+          if (st) {
+            st.sentFrags = this.gop.length;
+            st.sentBytes = this.gopBytes;
+            if (this.gop.length === 0) st.needKeyframe = true;
+          }
         } catch {
           /* ignore */
         }
@@ -277,61 +445,159 @@ export class StreamRoom extends DurableObject<Env> {
     return new Response(null, { status: 101, webSocket: client });
   }
 
+  private viewerState(ws: WebSocket): ViewerState {
+    let st = this.viewers.get(ws);
+    if (!st) {
+      st = {
+        sentFrags: 0,
+        sentBytes: 0,
+        baseFrags: null,
+        baseBytes: null,
+        ackFrags: 0,
+        ackBytes: 0,
+        needKeyframe: false,
+        rate: new Map(),
+      };
+      this.viewers.set(ws, st);
+    }
+    return st;
+  }
+
+  private lagFrags(st: ViewerState): number {
+    if (st.baseFrags === null) return 0;
+    return st.sentFrags - (st.ackFrags - st.baseFrags);
+  }
+
+  private lagBytes(st: ViewerState): number {
+    if (st.baseBytes === null) return 0;
+    return st.sentBytes - (st.ackBytes - st.baseBytes);
+  }
+
+  /** Fixed-window per-connection rate limit. True when allowed. */
+  private rateOk(ws: WebSocket, kind: string, limit: number, windowMs = 1000): boolean {
+    const st = this.viewerState(ws);
+    const now = Date.now();
+    const rec = st.rate.get(kind);
+    if (!rec || now >= rec.reset) {
+      st.rate.set(kind, { n: 1, reset: now + windowMs });
+      return true;
+    }
+    rec.n += 1;
+    return rec.n <= limit;
+  }
+
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     const att = ws.deserializeAttachment() as Attachment | null;
     if (typeof message === "string") {
+      const cap = att?.role === "publisher" ? MAX_PUBLISHER_MSG : MAX_VIEWER_MSG;
+      if (message.length > cap) return;
       await this.handleJson(ws, att, message);
       return;
     }
     if (att?.role !== "publisher") return;
-    const bytes = message instanceof ArrayBuffer ? new Uint8Array(message) : new Uint8Array(message);
+    const bytes = new Uint8Array(message);
     if (bytes.length < 1) return;
     const kind = bytes[0];
     if (kind === TYPE_SNAP) {
+      if (bytes.length > 2 * 1024 * 1024) return;
       this.lastSnap = bytes.slice(1);
       this.snapSeq += 1;
       // Do not persist the JPEG on the live-video path: storage I/O takes
       // the Durable Object input gate and stalls /publish for seconds.
-      if (this.apiKey() && !this.analyzing) {
+      // Only analyze when someone is watching.
+      if (this.apiKey() && !this.analyzing && this.ctx.getWebSockets("viewer").length > 0) {
         void this.ctx.storage.setAlarm(Date.now() + 1500);
       }
       return;
     }
-    if (kind === TYPE_INIT) this.lastInit = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-    if (kind === TYPE_FRAG) this.lastFrag = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-    for (const peer of this.ctx.getWebSockets()) {
-      if (peer === ws) continue;
-      const p = peer.deserializeAttachment() as Attachment | null;
-      if (p?.role !== "viewer") continue;
+    let keyframe = false;
+    if (kind === TYPE_INIT) {
+      this.lastInit = message;
+      this.gop = [];
+      this.gopBytes = 0;
+      this.awaitingFirstFrag = true;
+      this.videoTracks = videoTrackIds(bytes.subarray(1));
+    }
+    if (kind === TYPE_FRAG) {
+      keyframe = this.awaitingFirstFrag || isKeyframeFragment(bytes, this.videoTracks);
+      this.awaitingFirstFrag = false;
+      if (keyframe) {
+        this.gop = [];
+        this.gopBytes = 0;
+      }
+      if (keyframe || this.gop.length > 0) {
+        this.gop.push(message);
+        this.gopBytes += message.byteLength;
+        if (this.gopBytes > GOP_CACHE_MAX_BYTES) {
+          this.gop = [];
+          this.gopBytes = 0;
+        }
+      }
+    }
+    for (const peer of this.ctx.getWebSockets("viewer")) {
       if (peer.readyState !== WebSocket.OPEN) continue;
+      const st = this.viewerState(peer);
+      if (kind === TYPE_FRAG) {
+        if (st.needKeyframe) {
+          if (!keyframe || this.lagFrags(st) > LAG_RESUME_FRAGS) continue;
+          st.needKeyframe = false;
+        } else if (
+          this.lagFrags(st) > LAG_MAX_FRAGS ||
+          this.lagBytes(st) > LAG_MAX_BYTES
+        ) {
+          // Behind live: drop to the next keyframe rather than queue
+          // minutes of stale video. Hopeless viewers get closed so the
+          // player reconnects at the live edge.
+          if (this.lagFrags(st) > LAG_MAX_FRAGS * 6) {
+            try {
+              peer.close(1013, "too far behind live");
+            } catch {
+              /* ignore */
+            }
+            continue;
+          }
+          st.needKeyframe = true;
+          if (!keyframe) continue;
+          st.needKeyframe = false;
+        }
+      }
       try {
         peer.send(message);
+        if (kind === TYPE_FRAG) {
+          st.sentFrags += 1;
+          st.sentBytes += message.byteLength;
+        }
       } catch {
-        /* drop-oldest equivalent: skip a full send buffer */
+        /* socket closing */
       }
     }
   }
 
   private async handleJson(ws: WebSocket, att: Attachment | null, raw: string): Promise<void> {
-    let v: { type?: string; hash?: string; exp?: number; control?: boolean; ai?: boolean; audio?: boolean; voice?: boolean; action?: string; x?: number; y?: number; text?: string; key?: string; dy?: number; task?: string };
+    let v: { type?: string; hash?: string; exp?: number; control?: boolean; ai?: boolean; audio?: boolean; voice?: boolean; action?: string; x?: number; y?: number; text?: string; key?: string; dy?: number; task?: string; frags?: number; bytes?: number };
     try {
       v = JSON.parse(raw) as typeof v;
     } catch {
       return;
     }
     if (att?.role === "publisher") {
-      if (v.type === "otp" && typeof v.hash === "string") {
-        this.otpHash = v.hash;
-        this.otpExp = Number(v.exp) || Date.now() + 300_000;
-        const rec = v as { unattended?: string };
+      if (v.type === "otp") {
+        const rec = v as { unattended?: string; pin_hmac?: string; unattended_hmac?: string };
+        this.otpHash = typeof v.hash === "string" ? v.hash : "";
+        this.pinHmac = typeof rec.pin_hmac === "string" ? rec.pin_hmac : "";
+        this.otpExp = Number(v.exp) || 0;
         this.unattendedHash =
           typeof rec.unattended === "string" && rec.unattended.length === 64 ? rec.unattended : "";
-        this.fails = 0;
-        this.lockUntil = 0;
-        await this.ctx.storage.put("otp", {
+        this.unattendedHmac =
+          typeof rec.unattended_hmac === "string" ? rec.unattended_hmac : "";
+        // Write-behind: awaiting storage here stalls the input gate and
+        // delays video fan-out behind a disk write.
+        void this.ctx.storage.put("otp", {
           hash: this.otpHash,
           exp: this.otpExp,
           unattended: this.unattendedHash,
+          pin_hmac: this.pinHmac,
+          unattended_hmac: this.unattendedHmac,
         });
       }
       if (v.type === "flags") {
@@ -346,14 +612,16 @@ export class StreamRoom extends DurableObject<Env> {
         if (Array.isArray(rec.displays)) this.displays = rec.displays;
         const macs = cleanMacs(rec.macs);
         if (macs.length) this.flags.macs = macs;
-        await this.ctx.storage.put("flags", this.flags);
+        void this.ctx.storage.put("flags", this.flags);
         this.broadcastViewers(this.flagsJson());
       }
       if (v.type === "clipboard") {
         this.broadcastViewers(raw);
       }
       if (v.type === "thumbs") {
-        this.broadcastViewers(raw);
+        // Previews are expendable: never queue them behind live video
+        // for a viewer that is already behind.
+        if (raw.length <= 512 * 1024) this.broadcastViewers(raw, true);
       }
       if (v.type === "file") {
         const rec = v as { action?: string; data?: string; error?: string; name?: string };
@@ -375,10 +643,34 @@ export class StreamRoom extends DurableObject<Env> {
       return;
     }
     if (att?.role !== "viewer") return;
-    const session = att.session || "";
-    if (!(await this.sessionOk(session))) return;
+    // Auth was validated at connect; the attachment carries hash+expiry.
+    // Checking synchronously here keeps input messages in order (an
+    // awaited SHA-256 per mouse move reordered click before move).
+    const session = att.sessionHash || "";
+    if (!session || !att.exp || att.exp <= Date.now() || !this.sessions.has(session)) {
+      try {
+        ws.close(4401, "session expired");
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+    if (v.type === "ack") {
+      const st = this.viewerState(ws);
+      const frags = Number(v.frags) || 0;
+      const bytes = Number(v.bytes) || 0;
+      if (st.baseFrags === null) {
+        // First ack after connect or hibernation: baseline the offset.
+        st.baseFrags = frags - st.sentFrags;
+        st.baseBytes = bytes - st.sentBytes;
+      }
+      st.ackFrags = Math.max(st.ackFrags, frags);
+      st.ackBytes = Math.max(st.ackBytes, bytes);
+      return;
+    }
     if (v.type === "control") {
       if (!this.flags.control) return;
+      if (!this.rateOk(ws, "control", 300)) return;
       if (this.controller && this.controller !== session) return;
       this.controller = session;
       this.sendPublisher(JSON.stringify({ ...v, session, type: "control" }));
@@ -386,28 +678,41 @@ export class StreamRoom extends DurableObject<Env> {
     }
     if (v.type === "file") {
       if (!this.flags.control) return;
+      if (!this.rateOk(ws, "file", 600)) return;
       this.sendPublisher(JSON.stringify({ ...v, session, type: "file" }));
       return;
     }
     if (v.type === "display") {
       if (!this.flags.control) return;
+      if (!this.rateOk(ws, "display", 10)) return;
       this.sendPublisher(JSON.stringify({ ...v, session, type: "display" }));
       return;
     }
     if (v.type === "quality") {
+      // Encoder retune restarts capture for everyone: controller only,
+      // debounced.
+      if (!this.flags.control || this.controller !== session) return;
+      const now = Date.now();
+      if (now - this.lastQualityAt < 2000) return;
+      this.lastQualityAt = now;
       this.sendPublisher(JSON.stringify({ ...v, session, type: "quality" }));
       return;
     }
     if (v.type === "voice") {
       if (!this.flags.voice) return;
+      if (!this.rateOk(ws, "voice", 60)) return;
       this.sendPublisher(JSON.stringify({ ...v, session, type: "voice" }));
       return;
     }
     if (v.type === "computer-use") {
       if (!this.flags.ai) return;
-      this.sendPublisher(JSON.stringify({ type: "computer-use", task: v.task || "", session }));
+      if (!this.rateOk(ws, "computer-use", 2, 10_000)) return;
+      const task = typeof v.task === "string" ? v.task.slice(0, 8000) : "";
+      this.sendPublisher(JSON.stringify({ type: "computer-use", task, session }));
+      return;
     }
     if (v.type === "chat") {
+      if (!this.rateOk(ws, "chat", 10)) return;
       this.fanChat(raw, "viewer");
     }
   }
@@ -483,9 +788,8 @@ export class StreamRoom extends DurableObject<Env> {
   }
 
   private sendPublisher(msg: string): void {
-    for (const peer of this.ctx.getWebSockets()) {
-      const p = peer.deserializeAttachment() as Attachment | null;
-      if (p?.role !== "publisher" || peer.readyState !== WebSocket.OPEN) continue;
+    for (const peer of this.ctx.getWebSockets("publisher")) {
+      if (peer.readyState !== WebSocket.OPEN) continue;
       try {
         peer.send(msg);
       } catch {
@@ -494,14 +798,14 @@ export class StreamRoom extends DurableObject<Env> {
     }
   }
 
-  private broadcastViewers(msg: string): void {
-    for (const peer of this.ctx.getWebSockets()) {
-      const p = peer.deserializeAttachment() as Attachment | null;
-      if (p?.role !== "viewer" || peer.readyState !== WebSocket.OPEN) continue;
+  private broadcastViewers(msg: string, skipLagging = false): void {
+    for (const peer of this.ctx.getWebSockets("viewer")) {
+      if (peer.readyState !== WebSocket.OPEN) continue;
+      if (skipLagging && this.viewerState(peer).needKeyframe) continue;
       try {
         peer.send(msg);
       } catch {
-        /* skip a full send buffer */
+        /* socket closing */
       }
     }
   }
@@ -519,19 +823,32 @@ export class StreamRoom extends DurableObject<Env> {
     return true;
   }
 
+  private authHydrated = false;
+
   private async hydrateAuth(): Promise<void> {
-    if (!this.otpHash) {
-      const otp = await this.ctx.storage.get<{ hash: string; exp: number; unattended?: string }>("otp");
-      if (otp?.hash) {
-        this.otpHash = otp.hash;
-        this.otpExp = otp.exp;
-        this.unattendedHash = otp.unattended || "";
-      }
+    if (this.authHydrated) return;
+    this.authHydrated = true;
+    const otp = await this.ctx.storage.get<{
+      hash: string;
+      exp: number;
+      unattended?: string;
+      pin_hmac?: string;
+      unattended_hmac?: string;
+    }>("otp");
+    if (otp && !this.otpHash && !this.pinHmac) {
+      this.otpHash = otp.hash || "";
+      this.otpExp = otp.exp || 0;
+      this.unattendedHash = otp.unattended || "";
+      this.pinHmac = otp.pin_hmac || "";
+      this.unattendedHmac = otp.unattended_hmac || "";
     }
     if (this.sessions.size === 0) {
       const sess = await this.ctx.storage.get<Record<string, number>>("sessions");
       if (sess) {
-        for (const [k, exp] of Object.entries(sess)) this.sessions.set(k, exp);
+        const now = Date.now();
+        for (const [k, exp] of Object.entries(sess)) {
+          if (exp > now) this.sessions.set(k, exp);
+        }
       }
     }
     if (!this.flagsHydrated) {
@@ -567,10 +884,9 @@ export class StreamRoom extends DurableObject<Env> {
   }
 
   private publisherLive(except?: WebSocket): boolean {
-    for (const peer of this.ctx.getWebSockets()) {
+    for (const peer of this.ctx.getWebSockets("publisher")) {
       if (except && peer === except) continue;
-      if (peer.readyState !== WebSocket.OPEN) continue;
-      if (this.isPublisher(peer)) return true;
+      if (peer.readyState === WebSocket.OPEN) return true;
     }
     return false;
   }
@@ -603,14 +919,26 @@ export class StreamRoom extends DurableObject<Env> {
     } catch {
       return;
     }
-    if (att?.role === "viewer" && att.session && this.controller === att.session) {
+    if (att?.role === "viewer" && att.sessionHash && this.controller === att.sessionHash) {
       this.controller = null;
-      this.sendPublisher(JSON.stringify({ type: "revoke", session: att.session }));
+      this.sendPublisher(JSON.stringify({ type: "revoke", session: att.sessionHash }));
     }
+  }
+
+  private onPublisherGone(ws: WebSocket): void {
+    // A replaced publisher's close must not clear the new publisher's
+    // cache or announce offline after it announced live.
+    if (this.publisherLive(ws)) return;
+    this.lastInit = null;
+    this.gop = [];
+    this.gopBytes = 0;
+    this.awaitingFirstFrag = false;
+    this.broadcastViewers(this.flagsJson(ws));
   }
 
   async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
     this.dropViewerController(ws);
+    this.viewers.delete(ws);
     const wasPublisher = this.isPublisher(ws);
     const safe = code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000;
     try {
@@ -618,25 +946,20 @@ export class StreamRoom extends DurableObject<Env> {
     } catch {
       /* ignore */
     }
-    if (wasPublisher) {
-      await this.hydrateAuth();
-      this.broadcastViewers(this.flagsJson(ws));
-    }
+    if (wasPublisher) this.onPublisherGone(ws);
   }
 
   async webSocketError(ws: WebSocket, error: unknown): Promise<void> {
     console.error(JSON.stringify({ message: "websocket error", error: String(error) }));
     this.dropViewerController(ws);
+    this.viewers.delete(ws);
     const wasPublisher = this.isPublisher(ws);
     try {
       ws.close(1011, "error");
     } catch {
       /* ignore */
     }
-    if (wasPublisher) {
-      await this.hydrateAuth();
-      this.broadcastViewers(this.flagsJson(ws));
-    }
+    if (wasPublisher) this.onPublisherGone(ws);
   }
 
   async alarm(): Promise<void> {
@@ -701,6 +1024,20 @@ export class StreamRoom extends DurableObject<Env> {
       return { ok: false, error: "no screenshot yet — origin sends a snapshot every ~8s while publishing" };
     }
     return { ok: true };
+  }
+
+  /** Per-session LLM budget: at most `limit` calls per minute. */
+  private llmRateOk(sess: string, limit: number): boolean {
+    const now = Date.now();
+    const key = sess.slice(0, 16);
+    const hits = (this.askAt.get(key) ?? []).filter((t) => now - t < 60_000);
+    if (hits.length >= limit) {
+      this.askAt.set(key, hits);
+      return false;
+    }
+    hits.push(now);
+    this.askAt.set(key, hits);
+    return true;
   }
 
   private async handleApi(request: Request, url: URL): Promise<Response> {
@@ -787,7 +1124,7 @@ export class StreamRoom extends DurableObject<Env> {
         await drain(request);
         return Response.json({ error: "ai control disabled" }, { status: 403, headers });
       }
-      const parsed = await readJsonObject(request);
+      const parsed = await readJsonObject(request, 16 * 1024);
       if (!parsed.ok) {
         return Response.json({ error: parsed.error }, { status: 400, headers });
       }
@@ -799,6 +1136,9 @@ export class StreamRoom extends DurableObject<Env> {
       return Response.json({ ok: true, accepted: true }, { headers });
     }
     if (url.pathname === "/api/analyze-now" && request.method === "POST") {
+      if (!this.llmRateOk(sess, 2)) {
+        return Response.json({ error: "rate limited" }, { status: 429, headers });
+      }
       try {
         await request.text();
       } catch {
@@ -813,19 +1153,24 @@ export class StreamRoom extends DurableObject<Env> {
       return Response.json(result, { headers });
     }
     if (url.pathname === "/api/ask" && request.method === "POST") {
-      const parsed = await readJsonObject(request);
+      if (!this.llmRateOk(sess, 6) || this.asking) {
+        return Response.json({ error: "rate limited" }, { status: 429, headers });
+      }
+      const parsed = await readJsonObject(request, 4096);
       if (!parsed.ok) {
         return Response.json({ error: parsed.error }, { status: 400, headers });
       }
-      const question = requiredString(parsed.value, "question");
-      if (typeof question !== "string") {
-        return Response.json({ error: question.error }, { status: 400, headers });
+      const questionRaw = requiredString(parsed.value, "question");
+      if (typeof questionRaw !== "string") {
+        return Response.json({ error: questionRaw.error }, { status: 400, headers });
       }
+      const question = questionRaw.slice(0, 500);
       if (this.apiKey()) await this.hydrate();
       const ready = this.llmReady();
       if (!ready.ok) {
         return Response.json({ error: ready.error }, { status: 503, headers });
       }
+      this.asking = true;
       try {
         const text = await completeVision(
           this.lastSnap!,
@@ -839,7 +1184,9 @@ export class StreamRoom extends DurableObject<Env> {
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         console.error(JSON.stringify({ message: "llm ask failed", error: msg }));
-        return Response.json({ error: msg }, { status: 502, headers });
+        return Response.json({ error: "vision model unavailable" }, { status: 502, headers });
+      } finally {
+        this.asking = false;
       }
     }
     return Response.json({ error: "not found" }, { status: 404, headers });
@@ -847,7 +1194,7 @@ export class StreamRoom extends DurableObject<Env> {
 
   private async redeem(request: Request, headers: Record<string, string>): Promise<Response> {
     await this.hydrateAuth();
-    const parsed = await readJsonObject(request);
+    const parsed = await readJsonObject(request, 1024);
     if (!parsed.ok) {
       return Response.json({ error: parsed.error }, { status: 400, headers });
     }
@@ -857,45 +1204,87 @@ export class StreamRoom extends DurableObject<Env> {
     }
     const pin = pinOrErr;
     const now = Date.now();
+    // Per-IP lockout: a global lockout lets any attacker keep the real
+    // viewer locked out forever with 5 bad PINs every 30 seconds.
+    const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+    const ipRec = this.ipFails.get(ip);
+    if (ipRec && now < ipRec.lockUntil) {
+      return Response.json({ error: "rate limited" }, { status: 429, headers });
+    }
     if (this.lockUntil && now < this.lockUntil) {
       return Response.json({ error: "rate limited" }, { status: 429, headers });
     }
     const hash = await sha256hex(pin);
     const enc = new TextEncoder();
     const ga = await crypto.subtle.digest("SHA-256", enc.encode(hash));
-    const pinOk =
-      !!this.otpHash &&
-      this.otpExp > now &&
-      pin.length === 6 &&
+    const eqHash = async (stored: string): Promise<boolean> =>
       crypto.subtle.timingSafeEqual(
         ga,
-        await crypto.subtle.digest("SHA-256", enc.encode(this.otpHash || "none")),
+        await crypto.subtle.digest("SHA-256", enc.encode(stored || "none")),
       );
-    const unattendedOk =
-      !!this.unattendedHash &&
+    // Preferred: HMAC verifier keyed by STREAM_TOKEN, so a leaked
+    // verifier cannot be brute-forced over the PIN space offline.
+    const streamKey = (this.env.STREAM_TOKEN ?? "").trim();
+    let pinOk = false;
+    let unattendedOk = false;
+    const candidateHmac =
+      (this.pinHmac || this.unattendedHmac) && streamKey
+        ? await hmacHex(streamKey, hash)
+        : "";
+    const eqHmac = async (stored: string): Promise<boolean> =>
+      !!candidateHmac &&
       crypto.subtle.timingSafeEqual(
-        ga,
-        await crypto.subtle.digest("SHA-256", enc.encode(this.unattendedHash || "none")),
+        await crypto.subtle.digest("SHA-256", enc.encode(candidateHmac)),
+        await crypto.subtle.digest("SHA-256", enc.encode(stored || "none")),
       );
+    if (this.pinHmac && streamKey) {
+      pinOk = this.otpExp > now && pin.length === 6 && (await eqHmac(this.pinHmac));
+    } else {
+      pinOk = !!this.otpHash && this.otpExp > now && pin.length === 6 && (await eqHash(this.otpHash));
+    }
+    if (this.unattendedHmac && streamKey) {
+      unattendedOk = await eqHmac(this.unattendedHmac);
+    } else {
+      unattendedOk = !!this.unattendedHash && (await eqHash(this.unattendedHash));
+    }
     if (!pinOk && !unattendedOk) {
+      const rec = ipRec ?? { n: 0, lockUntil: 0 };
+      rec.n += 1;
+      if (rec.n >= FAIL_LIMIT) {
+        rec.lockUntil = now + LOCKOUT_MS * Math.min(10, rec.n / FAIL_LIMIT);
+        rec.n = 0;
+      }
+      this.ipFails.set(ip, rec);
+      if (this.ipFails.size > 1024) this.ipFails.clear();
       this.fails += 1;
-      if (this.fails >= FAIL_LIMIT) {
+      if (this.fails >= FAIL_LIMIT * 10) {
         this.lockUntil = now + LOCKOUT_MS;
         this.fails = 0;
       }
       return Response.json({ error: "unauthorized" }, { status: 401, headers });
     }
     this.fails = 0;
+    this.ipFails.delete(ip);
     const token = hexRandom(32);
     const sh = await sha256hex(token);
+    for (const [k, exp] of this.sessions) {
+      if (exp <= now) this.sessions.delete(k);
+    }
+    while (this.sessions.size >= MAX_SESSIONS) {
+      const oldest = [...this.sessions.entries()].sort((a, b) => a[1] - b[1])[0];
+      if (!oldest) break;
+      this.sessions.delete(oldest[0]);
+    }
     this.sessions.set(sh, now + SESSION_TTL_MS);
     await this.persistSessions();
     const maxAge = Math.floor(SESSION_TTL_MS / 1000);
     headers = {
       ...headers,
-      "set-cookie": `streamaid_session=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`,
+      // Cookie-only session: the token is never returned in the body or
+      // placed in a URL, where it would land in logs and history.
+      "set-cookie": `streamaid_session=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAge}`,
     };
-    return Response.json({ session: token, expires_in_s: maxAge }, { headers });
+    return Response.json({ ok: true, expires_in_s: maxAge }, { headers });
   }
 
   private llmStatus() {
@@ -910,9 +1299,8 @@ export class StreamRoom extends DurableObject<Env> {
 
   private broadcastAnalysis(a: Analysis): void {
     const payload = JSON.stringify({ type: "analysis", data: a });
-    for (const peer of this.ctx.getWebSockets()) {
-      const p = peer.deserializeAttachment() as Attachment | null;
-      if (p?.role !== "viewer" || peer.readyState !== WebSocket.OPEN) continue;
+    for (const peer of this.ctx.getWebSockets("viewer")) {
+      if (peer.readyState !== WebSocket.OPEN) continue;
       try {
         peer.send(payload);
       } catch {

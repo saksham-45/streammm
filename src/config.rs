@@ -288,7 +288,10 @@ pub fn take_access_password(patch: &mut serde_json::Value) -> Option<String> {
     }
 }
 
-pub fn apply_unattended_password(cfg: &mut Config, password: Option<String>) -> Result<(), &'static str> {
+pub fn apply_unattended_password(
+    cfg: &mut Config,
+    password: Option<String>,
+) -> Result<(), &'static str> {
     if !cfg.access.unattended {
         cfg.access.password_hash.clear();
         return Ok(());
@@ -308,7 +311,9 @@ pub fn apply_unattended_password(cfg: &mut Config, password: Option<String>) -> 
     Ok(())
 }
 
-/// Host GET /api/config: never send the hash, only whether a password is set.
+/// Host GET /api/config: never send secrets back to the browser. The UI
+/// round-trips this object on save, so empty secret fields mean "keep the
+/// stored value" in `merge_patch` callers (see api_config_post).
 pub fn redact_access(cfg: &Config) -> serde_json::Value {
     let mut v = serde_json::to_value(cfg).unwrap_or(serde_json::json!({}));
     if let Some(access) = v.get_mut("access").and_then(|x| x.as_object_mut()) {
@@ -316,7 +321,69 @@ pub fn redact_access(cfg: &Config) -> serde_json::Value {
         access.remove("password_hash");
         access.insert("password_set".into(), serde_json::json!(set));
     }
+    if let Some(obj) = v.as_object_mut() {
+        let token_set = !cfg.token.is_empty();
+        obj.insert("token".into(), serde_json::json!(""));
+        obj.insert("token_set".into(), serde_json::json!(token_set));
+    }
+    if let Some(llm) = v.get_mut("llm").and_then(|x| x.as_object_mut()) {
+        let set = !cfg.llm.api_key.is_empty();
+        llm.insert("api_key".into(), serde_json::json!(""));
+        llm.insert("api_key_set".into(), serde_json::json!(set));
+    }
+    if let Some(cf) = v.get_mut("cloudflare").and_then(|x| x.as_object_mut()) {
+        // publish_url historically embeds ?token=<STREAM_TOKEN>.
+        let stripped = strip_url_token(&cfg.cloudflare.publish_url);
+        cf.insert("publish_url".into(), serde_json::json!(stripped));
+    }
     v
+}
+
+pub fn strip_url_token(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(mut u) => {
+            let kept: Vec<(String, String)> = u
+                .query_pairs()
+                .filter(|(k, _)| k != "token")
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            u.query_pairs_mut().clear().extend_pairs(kept.iter());
+            if u.query().is_some_and(|q| q.is_empty()) {
+                u.set_query(None);
+            }
+            u.to_string()
+        }
+        Err(_) => raw.to_string(),
+    }
+}
+
+pub fn url_token(raw: &str) -> String {
+    url::Url::parse(raw)
+        .ok()
+        .and_then(|u| {
+            u.query_pairs()
+                .find(|(k, _)| k == "token")
+                .map(|(_, v)| v.into_owned())
+        })
+        .unwrap_or_default()
+}
+
+/// Publish endpoint must be wss://, except loopback ws:// for local dev.
+/// Anything else would ship the stream and the control channel in clear.
+pub fn validate_publish_url(raw: &str) -> Result<(), String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(());
+    }
+    let u = url::Url::parse(raw).map_err(|e| format!("publish_url: {e}"))?;
+    let loopback = matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "::1"));
+    match u.scheme() {
+        "wss" => Ok(()),
+        "ws" if loopback => Ok(()),
+        other => Err(format!(
+            "publish_url scheme {other:?} refused: use wss:// (ws:// only for loopback)"
+        )),
+    }
 }
 
 impl CloudflareConfig {
@@ -439,7 +506,20 @@ pub fn save(cfg: &Config, path: &Path) -> anyhow::Result<()> {
         }
     }
     let text = serde_json::to_string_pretty(cfg)? + "\n";
-    fs::write(path, text)?;
+    // config.json holds plaintext secrets: write atomically (temp file in
+    // the same directory, then rename) with owner-only permissions.
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let tmp = match dir {
+        Some(d) => d.join(".config.json.tmp"),
+        None => std::path::PathBuf::from(".config.json.tmp"),
+    };
+    fs::write(&tmp, text)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -458,7 +538,10 @@ mod tests {
         assert_eq!(cfg.capture.fps, 30);
         assert_eq!(cfg.capture.scale, 1.0);
         assert_eq!(cfg.capture.jpeg_quality, 95);
-        assert!(!cfg.capture.audio, "mic audio is off until the host enables it");
+        assert!(
+            !cfg.capture.audio,
+            "mic audio is off until the host enables it"
+        );
         assert_eq!(cfg.capture.audio_input, "0");
         assert_eq!(cfg.encoder.mode, "ffmpeg");
         assert_eq!(cfg.encoder.bitrate_kbps, 20000);
@@ -555,7 +638,10 @@ mod tests {
         assert_eq!(cfg.encoder.gop_frames, 12);
         assert_eq!(cfg.llm.model, "m");
         assert_eq!(cfg.port, 8080);
-        assert_eq!(cfg.cloudflare.publish_url, "wss://stream.example.com/publish");
+        assert_eq!(
+            cfg.cloudflare.publish_url,
+            "wss://stream.example.com/publish"
+        );
         let cfg2 = Config::from_value(serde_json::to_value(&cfg).unwrap());
         assert_eq!(cfg, cfg2);
     }
@@ -573,12 +659,16 @@ mod tests {
     fn blank_screen_patch_roundtrips() {
         let cfg = Config::default();
         assert!(!cfg.control.blank_screen);
-        let cfg = cfg.merge_patch(serde_json::json!({"control": {"blank_screen": true, "enabled": true}}));
+        let cfg = cfg
+            .merge_patch(serde_json::json!({"control": {"blank_screen": true, "enabled": true}}));
         assert!(cfg.control.blank_screen);
         assert!(cfg.control.enabled);
         let cfg = cfg.merge_patch(serde_json::json!({"control": {"blank_screen": false}}));
         assert!(!cfg.control.blank_screen);
-        assert!(cfg.control.enabled, "other control flags must survive the patch");
+        assert!(
+            cfg.control.enabled,
+            "other control flags must survive the patch"
+        );
     }
 
     #[test]
@@ -590,7 +680,10 @@ mod tests {
         assert_eq!(cfg.access.password_hash.len(), 64);
         let hash = cfg.access.password_hash.clone();
         apply_unattended_password(&mut cfg, Some("".into())).unwrap();
-        assert_eq!(cfg.access.password_hash, hash, "blank password must keep the hash");
+        assert_eq!(
+            cfg.access.password_hash, hash,
+            "blank password must keep the hash"
+        );
         let v = redact_access(&cfg);
         assert_eq!(v["access"]["unattended"], true);
         assert_eq!(v["access"]["password_set"], true);
@@ -598,8 +691,12 @@ mod tests {
         cfg.access.unattended = false;
         apply_unattended_password(&mut cfg, None).unwrap();
         assert!(cfg.access.password_hash.is_empty());
-        let mut patch = serde_json::json!({"access": {"unattended": true, "password": "leave-me-out"}});
-        assert_eq!(take_access_password(&mut patch).as_deref(), Some("leave-me-out"));
+        let mut patch =
+            serde_json::json!({"access": {"unattended": true, "password": "leave-me-out"}});
+        assert_eq!(
+            take_access_password(&mut patch).as_deref(),
+            Some("leave-me-out")
+        );
         assert!(patch["access"].get("password").is_none());
     }
 

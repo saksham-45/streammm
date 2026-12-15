@@ -26,6 +26,17 @@ async fn body_json(res: axum::response::Response) -> Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
+/// Session is cookie-only now: extract it from Set-Cookie, never the body.
+fn session_from_cookie(res: &axum::response::Response) -> String {
+    for v in res.headers().get_all("set-cookie") {
+        let c = v.to_str().unwrap_or("");
+        if let Some(rest) = c.strip_prefix("streamaid_session=") {
+            return rest.split(';').next().unwrap_or("").to_string();
+        }
+    }
+    String::new()
+}
+
 #[tokio::test]
 async fn wol_rejects_bad_mac() {
     let (_dir, app) = temp_app();
@@ -374,16 +385,20 @@ async fn pin_mint_redeem_session_gates_watch_not_stream_token() {
     let set_cookie = cookies.join("; ");
     assert!(set_cookie.contains("streamaid_session="));
     assert!(
-        set_cookie.contains("Max-Age=86400"),
-        "session cookie must last a day, got {set_cookie}"
+        set_cookie.contains("Max-Age=14400"),
+        "session cookie must last four hours, got {set_cookie}"
     );
-    let sess = body_json(ok).await;
-    let session = sess["session"].as_str().unwrap().to_string();
+    let session = session_from_cookie(&ok);
     assert!(!session.is_empty());
+    let sess = body_json(ok).await;
+    assert!(
+        sess.get("session").is_none(),
+        "token must not be in the body"
+    );
     assert_eq!(
         sess["expires_in_s"].as_u64().unwrap_or(0),
-        86400,
-        "redeemed session must last a day"
+        14400,
+        "redeemed session must last four hours"
     );
 
     let watch = router
@@ -591,10 +606,8 @@ async fn computer_use_forbidden_when_disabled_and_stub_when_enabled() {
         )
         .await
         .unwrap();
-    let session = body_json(redeemed).await["session"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let session = session_from_cookie(&redeemed);
+    assert!(!session.is_empty());
 
     let off = router
         .clone()
@@ -1000,8 +1013,8 @@ async fn otp_redeem_rejects_malformed_empty_and_non_string_pin() {
     );
     let sess = body_json(ok).await;
     assert!(
-        sess["session"].as_str().filter(|s| !s.is_empty()).is_some(),
-        "valid redeem must return session, got {sess}"
+        sess.get("session").is_none(),
+        "valid redeem must not return the token in the body, got {sess}"
     );
 }
 
@@ -1078,8 +1091,8 @@ async fn unattended_password_redeems_after_pin_expires() {
     assert_eq!(ok.status(), StatusCode::OK);
     let sess = body_json(ok).await;
     assert!(
-        sess["session"].as_str().filter(|s| !s.is_empty()).is_some(),
-        "unattended password must issue a session after the PIN expires, got {sess}"
+        sess.get("session").is_none(),
+        "unattended redeem must not return the token in the body, got {sess}"
     );
 }
 
@@ -1172,10 +1185,8 @@ async fn computer_use_rejects_unauthorized_malformed_missing_task_and_ai_off() {
         Body::from(json!({"pin": pin}).to_string()),
     )
     .await;
-    let session = body_json(redeemed).await["session"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let session = session_from_cookie(&redeemed);
+    assert!(!session.is_empty());
     let cookie = format!("streamaid_session={session}");
 
     let ai_off = router
@@ -1324,7 +1335,10 @@ async fn files_put_list_download_and_reject_traversal() {
     assert_eq!(big_dl.status(), StatusCode::OK);
     let cl = big.len().to_string();
     assert_eq!(
-        big_dl.headers().get("content-length").and_then(|v| v.to_str().ok()),
+        big_dl
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
         Some(cl.as_str())
     );
     let got = big_dl.into_body().collect().await.unwrap().to_bytes();
@@ -1390,7 +1404,11 @@ async fn files_put_list_download_and_reject_traversal() {
         .await
         .unwrap();
     assert_eq!(del_tree.status(), StatusCode::OK);
-    assert!(!app.files.join_under("inbox", "", "Nested").unwrap().exists());
+    assert!(!app
+        .files
+        .join_under("inbox", "", "Nested")
+        .unwrap()
+        .exists());
 
     app.files.put_bytes("rename-me.txt", b"hi").unwrap();
     let renamed = router
@@ -1441,7 +1459,10 @@ async fn files_put_list_download_and_reject_traversal() {
         .unwrap();
     assert_eq!(zip_dl.status(), StatusCode::OK);
     assert_eq!(
-        zip_dl.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        zip_dl
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
         Some("application/zip")
     );
     let disp = zip_dl
@@ -1453,7 +1474,9 @@ async fn files_put_list_download_and_reject_traversal() {
     let zip_bytes = zip_dl.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&zip_bytes[..4], b"PK\x03\x04");
     assert!(
-        zip_bytes.windows(b"hello-zip".len()).any(|w| w == b"hello-zip"),
+        zip_bytes
+            .windows(b"hello-zip".len())
+            .any(|w| w == b"hello-zip"),
         "zip must contain the folder file"
     );
 
@@ -1602,10 +1625,8 @@ async fn viewer_files_forbidden_until_control_enabled() {
         Body::from(json!({"pin": pin}).to_string()),
     )
     .await;
-    let session = body_json(redeemed).await["session"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let session = session_from_cookie(&redeemed);
+    assert!(!session.is_empty());
     let cookie = format!("streamaid_session={session}");
 
     let off = router

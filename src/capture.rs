@@ -15,7 +15,8 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 pub fn capture_backoff(prev: Duration) -> Duration {
-    prev.saturating_mul(2).clamp(Duration::from_secs(1), Duration::from_secs(8))
+    prev.saturating_mul(2)
+        .clamp(Duration::from_secs(1), Duration::from_secs(8))
 }
 
 /// Cold start with no frames (TCC denial): do not respawn ffmpeg every few
@@ -83,10 +84,11 @@ impl Capture {
             st.input = input.clone();
             st.error.clear();
             st.running = true;
+            // 100 ms fragments: fps/10 frames each (status fps math).
             st.frames_per_fragment = if cfg.encoder.mode == "mjpeg" {
                 1
             } else {
-                cfg.encoder.gop_frames
+                (cfg.capture.fps / 10).max(1)
             };
             st.width = 0;
             st.height = 0;
@@ -103,7 +105,8 @@ impl Capture {
                     st.height = 0;
                 }
                 hub.clear();
-                let result = run_ffmpeg(cfg.clone(), input.clone(), hub.clone(), status.clone()).await;
+                let result =
+                    run_ffmpeg(cfg.clone(), input.clone(), hub.clone(), status.clone()).await;
                 let had_media = status.lock().width > 0;
                 match result {
                     Ok(()) => {
@@ -221,7 +224,9 @@ pub fn enumerate_devices() -> Vec<Device> {
         return cg.into_iter().map(Device::from).collect();
     }
     ff.into_iter()
-        .map(|(dev_id, screen_idx, label)| device_from_ffmpeg_screen(&dev_id, screen_idx, &label, &cg))
+        .map(|(dev_id, screen_idx, label)| {
+            device_from_ffmpeg_screen(&dev_id, screen_idx, &label, &cg)
+        })
         .collect()
 }
 
@@ -339,7 +344,10 @@ async fn run_ffmpeg(
             anyhow::anyhow!("failed to start ffmpeg: {e}")
         }
     })?;
-    let mut stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("no stdout"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("no stdout"))?;
     let stderr = child.stderr.take();
     if let Some(mut err) = stderr {
         let status = status.clone();

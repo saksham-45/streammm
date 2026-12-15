@@ -17,13 +17,15 @@ pub async fn encode_snapshot(init: Option<&[u8]>, latest: &Media) -> Option<Vec<
     if latest.kind != TYPE_FRAG {
         return None;
     }
-    let mut input = Vec::with_capacity(
-        init.map(|i| i.len()).unwrap_or(0) + latest.data.len(),
-    );
+    let mut input = Vec::with_capacity(init.map(|i| i.len()).unwrap_or(0) + latest.data.len());
     if let Some(i) = init {
         input.extend_from_slice(i);
     }
     input.extend_from_slice(&latest.data);
+    encode_snapshot_bytes(input).await
+}
+
+pub async fn encode_snapshot_bytes(input: Vec<u8>) -> Option<Vec<u8>> {
     let mut child = Command::new("ffmpeg")
         .args([
             "-hide_banner",
@@ -76,8 +78,18 @@ pub fn spawn(hub: Hub) {
             if latest.kind == TYPE_SNAP {
                 continue;
             }
-            let init = hub.init_segment();
-            match encode_snapshot(init.as_deref(), &latest).await {
+            let jpeg = if latest.kind == TYPE_JPEG {
+                encode_snapshot(None, &latest).await
+            } else if let Some((init, gop)) = hub.snapshot_units() {
+                let mut input = init.to_vec();
+                for frag in &gop {
+                    input.extend_from_slice(&frag.data);
+                }
+                encode_snapshot_bytes(input).await
+            } else {
+                None
+            };
+            match jpeg {
                 Some(jpeg) => {
                     hub.publish_unit(TYPE_SNAP, Bytes::from(jpeg), 0, 0);
                 }
@@ -96,11 +108,14 @@ mod tests {
 
     #[tokio::test]
     async fn jpeg_passthrough() {
+        let data = Bytes::from_static(b"\xff\xd8\xff\xd9");
         let m = Media {
             kind: TYPE_JPEG,
-            data: Bytes::from_static(b"\xff\xd8\xff\xd9"),
+            packed: data.clone(),
+            data,
             width: 10,
             height: 10,
+            keyframe: true,
         };
         let out = encode_snapshot(None, &m).await.unwrap();
         assert_eq!(out, b"\xff\xd8\xff\xd9");

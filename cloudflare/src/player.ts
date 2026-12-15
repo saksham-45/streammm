@@ -229,8 +229,8 @@ export const PLAYER_HTML = `<!doctype html>
 <script>
 (function () {
   var TYPE_INIT = 1, TYPE_FRAG = 2, TYPE_JPEG = 3, TYPE_SNAP = 4;
-  var LIVE = 0.45, CAP = 24;
-  var session = "";
+  var LIVE = 0.7, PENDING_MAX_BYTES = 8 * 1024 * 1024, PENDING_MAX = 40;
+  var session = ""; // cookie-only auth; never put the token in a URL
   var controlOn = false;
   var audioOn = false;
   var aiOn = false;
@@ -269,12 +269,13 @@ export const PLAYER_HTML = `<!doctype html>
   }
 
   var MS = mediaSourceCtor();
-  var ms, sb, ws, pending = [], liveSeeked = false, jpegMode = false, reconnectTimer = null;
+  var ms, sb, ws, pending = [], pendingBytes = 0, liveSeeked = false, jpegMode = false, reconnectTimer = null;
+  var playerGen = 0, wsGen = 0, backoffMs = 500, haveInit = false, lastInitKey = "";
+  var ackFrags = 0, ackBytes = 0, lastFragAt = 0, watchdog = null, objectUrl = null, quotaRetried = false;
 
   function wsUrl() {
     var u = new URL("/watch", location.href);
     u.protocol = u.protocol.replace("http", "ws");
-    u.searchParams.set("session", session);
     return u.toString();
   }
   function sendControl(action, extra) {
@@ -1654,20 +1655,39 @@ export const PLAYER_HTML = `<!doctype html>
       fileInput.value = "";
     });
   }
+  function sendAck() {
+    if (ws && ws.readyState === 1) {
+      try { ws.send(JSON.stringify({ type: "ack", frags: ackFrags, bytes: ackBytes })); } catch (e) {}
+    }
+  }
+  function initKey(chunk) {
+    var h = chunk.length;
+    for (var i = 0; i < chunk.length; i += 97) h = (h * 31 + chunk[i]) >>> 0;
+    return h + ":" + chunk.length;
+  }
   function enqueue(kind, chunk) {
     if (kind === TYPE_INIT) {
+      var key = initKey(chunk);
+      if (haveInit && key === lastInitKey) return; // duplicate init: no-op
+      lastInitKey = key;
+      haveInit = false;
       pending = [{ kind: kind, chunk: chunk }];
+      pendingBytes = chunk.length;
       return;
     }
-    if (pending.length >= CAP) {
-      var drop = -1;
-      for (var i = 0; i < pending.length; i++) {
-        if (pending[i].kind !== TYPE_INIT) { drop = i; break; }
-      }
-      if (drop >= 0) pending.splice(drop, 1);
-      else pending.shift();
-    }
+    if (!haveInit && !pending.length) return; // fragment before init: undecodable
     pending.push({ kind: kind, chunk: chunk });
+    pendingBytes += chunk.length;
+    if (pending.length > PENDING_MAX || pendingBytes > PENDING_MAX_BYTES) {
+      // Appends are stalled (hidden tab, slow decode). Dropping a middle
+      // fragment corrupts decode; reconnecting resyncs at the live GOP.
+      pending = [];
+      pendingBytes = 0;
+      haveInit = false;
+      lastInitKey = "";
+      liveSeeked = false;
+      if (ws) { try { ws.close(); } catch (e) {} }
+    }
   }
   function showTap() {
     tap.style.display = "flex";
@@ -1684,16 +1704,19 @@ export const PLAYER_HTML = `<!doctype html>
       canvas.style.display = "block";
       pill.textContent = "live (jpeg)";
     }
+    if (drawJpeg._busy) return; // latest frame wins; never queue decodes
+    drawJpeg._busy = true;
     var blob = new Blob([payload], { type: "image/jpeg" });
     if (typeof createImageBitmap === "function") {
       createImageBitmap(blob).then(function (bmp) {
+        drawJpeg._busy = false;
         if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
           canvas.width = bmp.width; canvas.height = bmp.height;
         }
         var ctx = canvas.getContext("2d");
         ctx.drawImage(bmp, 0, 0);
         if (bmp.close) bmp.close();
-      }).catch(function () {});
+      }).catch(function () { drawJpeg._busy = false; });
     } else {
       var img = new Image();
       img.onload = function () {
@@ -1705,40 +1728,90 @@ export const PLAYER_HTML = `<!doctype html>
     }
   }
 
+  function bufferedEnd() {
+    if (!sb || !sb.buffered.length) return 0;
+    return sb.buffered.end(sb.buffered.length - 1);
+  }
+  function evictBehind(keepS) {
+    if (!sb || sb.updating || !sb.buffered.length) return false;
+    var start = sb.buffered.start(0);
+    var cut = video.currentTime - keepS;
+    if (cut > start + 2) {
+      try { sb.remove(start, cut); return true; } catch (e) {}
+    }
+    return false;
+  }
   function pump() {
     if (!sb || sb.updating) return;
     if (!liveSeeked && sb.buffered.length) {
       var start = sb.buffered.start(0);
-      var end = sb.buffered.end(sb.buffered.length - 1);
+      var end = bufferedEnd();
       if (end - start >= 0.2) {
         liveSeeked = true;
         try { video.currentTime = Math.max(start, end - LIVE); } catch (e) {}
         video.play().catch(function () { showTap(); });
       }
     }
-    if (sb.buffered.length && video.currentTime) {
-      var lead = sb.buffered.end(sb.buffered.length - 1) - video.currentTime;
-      try { video.playbackRate = lead > 1 ? 1.08 : 1; } catch (e) {}
-    }
+    if (evictBehind(5)) return; // updateend re-enters pump
     if (!pending.length) return;
-    var item = pending.shift();
+    var item = pending[0];
     if (item.kind === TYPE_INIT) {
-      try {
-        if (sb.buffered.length) sb.remove(0, sb.buffered.end(sb.buffered.length - 1));
-      } catch (e) {}
+      if (sb.buffered.length) {
+        try { sb.remove(0, bufferedEnd()); } catch (e) {}
+        liveSeeked = false;
+        try { video.currentTime = 0; video.playbackRate = 1; } catch (e) {}
+        return; // updateend re-enters; init appends on a clean buffer
+      }
       liveSeeked = false;
-      try { video.currentTime = 0; } catch (e) {}
-      if (sb.buffered.length) { pending.unshift(item); return; }
     }
+    pending.shift();
+    pendingBytes -= item.chunk.length;
     try {
       sb.appendBuffer(item.chunk);
+      if (item.kind === TYPE_INIT) haveInit = true;
+      quotaRetried = false;
     } catch (e) {
-      if (item.kind === TYPE_INIT) pending.unshift(item);
+      if (e && e.name === "QuotaExceededError" && !quotaRetried) {
+        quotaRetried = true;
+        pending.unshift(item);
+        pendingBytes += item.chunk.length;
+        if (!evictBehind(1)) {
+          try { sb.remove(0, Math.max(0, video.currentTime - 0.5)); } catch (e2) { startMse(); }
+        }
+        return;
+      }
       startMse();
     }
   }
+  function watchdogTick(gen) {
+    if (gen !== playerGen || jpegMode) return;
+    var now = Date.now();
+    if (document.hidden) return;
+    if (video.paused && liveSeeked) video.play().catch(function () {});
+    if (!sb || !sb.buffered.length) return;
+    var end = bufferedEnd();
+    var lead = end - video.currentTime;
+    var inGap = true;
+    for (var i = 0; i < sb.buffered.length; i++) {
+      if (video.currentTime >= sb.buffered.start(i) - 0.05 && video.currentTime <= sb.buffered.end(i)) inGap = false;
+    }
+    if (liveSeeked && (lead > 3 || (inGap && lead > 0.3))) {
+      try { video.currentTime = Math.max(sb.buffered.start(sb.buffered.length - 1), end - LIVE); } catch (e) {}
+      try { video.playbackRate = 1; } catch (e) {}
+      return;
+    }
+    try {
+      video.playbackRate = lead > 1.6 ? 1.15 : lead > 1.0 ? 1.06 : lead < 0.35 ? 0.97 : 1;
+    } catch (e) {}
+    if (lastFragAt && now - lastFragAt > 4000 && ws && ws.readyState === 1 && hostLive) {
+      lastFragAt = now;
+      try { ws.close(); } catch (e) {} // silent stall: reconnect at live edge
+    }
+    evictBehind(5);
+  }
 
   function applyFlags(ctl) {
+    var wasControl = controlOn;
     controlOn = !!(ctl && (ctl.enabled || ctl.control));
     aiOn = !!(ctl && (ctl.ai_enabled || ctl.ai));
     var nextAudio = !!(ctl && ctl.audio);
@@ -1758,8 +1831,10 @@ export const PLAYER_HTML = `<!doctype html>
     if (!voiceOn) stopTalk();
     var qsel = document.getElementById("stream-quality");
     if (qsel && ctl && ctl.preset && document.activeElement !== qsel) qsel.value = ctl.preset;
-    if (controlOn) sendFileJson({ type: "file", action: "list", root: filePanes.a.root, path: filePanes.a.path });
+    if (controlOn && !wasControl) {
+      sendFileJson({ type: "file", action: "list", root: filePanes.a.root, path: filePanes.a.path });
       if (fileSplitOn) sendFileJson({ type: "file", action: "list", root: filePanes.b.root, path: filePanes.b.path });
+    }
     renderDisplays(ctl && ctl.displays, ctl && (ctl.display || ctl.input));
     fillWolMacs(ctl && ctl.macs);
     if (ctl && typeof ctl.publisher === "boolean") hostLive = ctl.publisher;
@@ -1940,6 +2015,12 @@ export const PLAYER_HTML = `<!doctype html>
     if (type === TYPE_SNAP) return;
     if (type === TYPE_JPEG) { drawJpeg(payload); return; }
     if (type === TYPE_INIT || type === TYPE_FRAG) {
+      if (type === TYPE_FRAG) {
+        ackFrags += 1;
+        ackBytes += payload.length + 1;
+        lastFragAt = Date.now();
+        if (ackFrags % 5 === 0) sendAck();
+      }
       enqueue(type, payload);
       pump();
     }
@@ -1948,36 +2029,49 @@ export const PLAYER_HTML = `<!doctype html>
   var onBinHandler = onBinary;
   function openWs(onBin) {
     if (onBin) onBinHandler = onBin;
+    var gen = ++wsGen;
     if (ws) {
-      try { ws.onclose = null; } catch (e) {}
+      try { ws.onclose = null; ws.onmessage = null; } catch (e) {}
       try { if (ws._ping) clearInterval(ws._ping); } catch (e) {}
       try { ws.close(); } catch (e) {}
     }
-    ws = new WebSocket(wsUrl());
-    ws.binaryType = "arraybuffer";
-    ws.onopen = function () {
+    var sock = new WebSocket(wsUrl());
+    ws = sock;
+    sock.binaryType = "arraybuffer";
+    sock.onopen = function () {
+      if (gen !== wsGen) return;
+      backoffMs = 500;
+      lastFragAt = Date.now();
       if (hostLive === false) pill.textContent = "host offline";
       else if (hostLive) pill.textContent = jpegMode ? "live (jpeg)" : "live";
       else pill.textContent = "waiting for host";
-      if (ws._ping) clearInterval(ws._ping);
-      ws._ping = setInterval(function () {
-        if (ws && ws.readyState === 1) { try { ws.send("ping"); } catch (e) {} }
+      sock._ping = setInterval(function () {
+        if (gen === wsGen && sock.readyState === 1) { try { sock.send("ping"); } catch (e) {} }
       }, 15000);
     };
-    ws.onclose = function () {
+    sock.onclose = function (ev) {
+      if (gen !== wsGen) return; // stale socket must not resurrect
+      if (sock._ping) { try { clearInterval(sock._ping); } catch (e) {} }
+      if (ev && ev.code === 4401) {
+        pill.textContent = "session expired";
+        document.getElementById("gate").style.display = "";
+        return;
+      }
       pill.textContent = "reconnecting";
-      if (ws && ws._ping) { try { clearInterval(ws._ping); } catch (e) {} }
       if (reconnectTimer) return;
+      var wait = backoffMs / 2 + Math.random() * (backoffMs / 2);
+      backoffMs = Math.min(15000, backoffMs * 2);
       reconnectTimer = setTimeout(function () {
         reconnectTimer = null;
-        openWs(onBinHandler);
-      }, 1000);
+        if (gen === wsGen) openWs(onBinHandler);
+      }, wait);
     };
-    ws.onmessage = function (ev) {
+    sock.onmessage = function (ev) {
+      if (gen !== wsGen) return;
       if (typeof ev.data === "string") { handleText(ev.data); return; }
       var buf = new Uint8Array(ev.data);
       if (!buf.length) return;
-      onBinHandler(buf[0], buf.slice(1));
+      onBinHandler(buf[0], buf.subarray(1)); // view, not a copy
     };
   }
 
@@ -1997,25 +2091,44 @@ export const PLAYER_HTML = `<!doctype html>
       startJpeg();
       return;
     }
-    if (ws) { try { ws.close(); } catch (e) {} }
-    pending = []; liveSeeked = false;
+    var gen = ++playerGen;
+    wsGen += 1; // invalidate the old socket's handlers before closing it
+    if (ws) {
+      try { ws.onclose = null; ws.onmessage = null; } catch (e) {}
+      try { if (ws._ping) clearInterval(ws._ping); } catch (e) {}
+      try { ws.close(); } catch (e) {}
+      ws = null;
+    }
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (watchdog) { clearInterval(watchdog); watchdog = null; }
+    pending = []; pendingBytes = 0; liveSeeked = false;
+    haveInit = false; lastInitKey = ""; quotaRetried = false;
+    try { video.playbackRate = 1; } catch (e) {}
     ms = new MS();
+    jpegMode = false;
     video.style.display = "block";
     canvas.style.display = "none";
-    video.src = URL.createObjectURL(ms);
+    if (objectUrl) { try { URL.revokeObjectURL(objectUrl); } catch (e) {} objectUrl = null; }
+    if (window.ManagedMediaSource && ms instanceof window.ManagedMediaSource) {
+      video.srcObject = ms;
+    } else {
+      objectUrl = URL.createObjectURL(ms);
+      video.src = objectUrl;
+    }
+    watchdog = setInterval(function () { watchdogTick(gen); }, 250);
     video.play().catch(function () { showTap(); });
     function onOpen() {
       var types = audioOn
         ? [
-            'video/mp4; codecs="avc1.64001F,mp4a.40.2"',
+            'video/mp4; codecs="avc1.640033,mp4a.40.2"',
             'video/mp4; codecs="avc1.640028,mp4a.40.2"',
-            'video/mp4; codecs="avc1.64001F"',
-            'video/mp4; codecs="avc1.640028"',
+            'video/mp4; codecs="avc1.64001F,mp4a.40.2"',
             "video/mp4"
           ]
         : [
-            'video/mp4; codecs="avc1.64001F"',
+            'video/mp4; codecs="avc1.640033"',
             'video/mp4; codecs="avc1.640028"',
+            'video/mp4; codecs="avc1.64001F"',
             'video/mp4; codecs="avc1.4D401F"',
             'video/mp4; codecs="avc1.42E01E"',
             "video/mp4"
@@ -2034,7 +2147,9 @@ export const PLAYER_HTML = `<!doctype html>
         startJpeg();
         return;
       }
+      try { ms.duration = Infinity; } catch (e) {}
       sb.addEventListener("updateend", pump);
+      sb.addEventListener("error", function () { if (gen === playerGen) startMse(); });
       openWs(onBinary);
     }
     ms.addEventListener("sourceopen", onOpen);
@@ -2042,9 +2157,7 @@ export const PLAYER_HTML = `<!doctype html>
   }
 
   function apiPath(p) {
-    var u = new URL(p, location.href);
-    if (session) u.searchParams.set("session", session);
-    return u.toString();
+    return new URL(p, location.href).toString(); // cookie auth, no token in URL
   }
   function fmtTs(ts) {
     return String(ts || "").replace("T", " ").slice(0, 19);
@@ -2136,13 +2249,13 @@ export const PLAYER_HTML = `<!doctype html>
   function unlockPlayer(sess, expires) {
     if (unlocked) return;
     unlocked = true;
-    if (sess) session = sess;
+    session = "";
     if (expires) pill.title = "session ~" + Math.round(expires / 3600) + "h";
     document.getElementById("gate").style.display = "none";
     pill.textContent = "connecting…";
     startMse();
     refreshLlm();
-    setInterval(refreshLlm, 4000);
+    setInterval(refreshLlm, 15000);
     (function loopMapThumbs() {
       paintMapThumbs();
       if (typeof requestAnimationFrame === "function") requestAnimationFrame(loopMapThumbs);
@@ -2159,18 +2272,32 @@ export const PLAYER_HTML = `<!doctype html>
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ pin: pin }),
     }).then(function (r) { return r.json().then(function (b) { return { status: r.status, b: b }; }); }).then(function (x) {
-      if (x.status !== 200 || !x.b.session) {
+      if (x.status !== 200 || !x.b.ok) {
         err.textContent = x.b.error || "bad PIN or password";
         pill.textContent = "bad PIN or password";
         return;
       }
-      unlockPlayer(x.b.session, x.b.expires_in_s);
+      unlockPlayer("", x.b.expires_in_s);
     }).catch(function (ex) { err.textContent = String(ex); });
+  });
+
+  document.addEventListener("visibilitychange", function () {
+    if (!unlocked) return;
+    if (document.hidden) {
+      pending = []; pendingBytes = 0; // never accumulate a stale backlog
+    } else {
+      haveInit = false; lastInitKey = ""; liveSeeked = false;
+      openWs(onBinHandler); // fresh init + GOP at the live edge
+      video.play().catch(function () {});
+    }
+  });
+  window.addEventListener("online", function () {
+    if (unlocked && (!ws || ws.readyState !== 1)) openWs(onBinHandler);
   });
 
   fetch("/api/analysis", { credentials: "include" }).then(function (r) {
     if (!r.ok) return;
-    unlockPlayer("", 86400);
+    unlockPlayer("", 14400);
   }).catch(function () {});
 })();
 </script>

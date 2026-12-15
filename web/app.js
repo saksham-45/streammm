@@ -1,9 +1,13 @@
 "use strict";
 
-const LIVE_EDGE_S = 0.45;
+const LIVE_EDGE_S = 0.7;
 const CATCHUP_LEAD_S = 1.0;
 const CATCHUP_RATE = 1.08;
-const PENDING_CAP = 24;
+// Queue budget in bytes and count: 24 GOP fragments was about 12 s of
+// stale video. Overflow resyncs at the live edge instead of dropping a
+// dependent fragment and corrupting decode.
+const PENDING_MAX = 40;
+const PENDING_MAX_BYTES = 8 * 1024 * 1024;
 const TYPE_INIT = 1;
 const TYPE_FRAG = 2;
 const TYPE_JPEG = 3;
@@ -17,7 +21,7 @@ function getCookie(name) {
   return m ? decodeURIComponent(m[1]) : "";
 }
 function setCookie(name, value) {
-  document.cookie = name + "=" + encodeURIComponent(value) + "; path=/; Max-Age=86400; SameSite=Lax";
+  document.cookie = name + "=" + encodeURIComponent(value) + "; path=/; Max-Age=14400; SameSite=Strict";
 }
 function currentToken() {
   try {
@@ -45,10 +49,13 @@ function url(path) {
 let cfg = null;
 let mode = "ffmpeg";
 let eventSource = null;
-let ms = null, sb = null, ws = null, pending = [];
-let mseReconnectTimer = null;
+let ms = null, sb = null, ws = null, pending = [], pendingBytes = 0;
+let mseReconnectTimer = null, jpegReconnectTimer = null;
 let liveSeeked = false;
 let wsFails = 0;
+let playerGen = 0, haveInit = false, lastInitKey = "", quotaRetried = false;
+let ackFrags = 0, ackBytes = 0, lastFragAt = 0, watchdogTimer = null;
+let playerMode = "";
 let lastCT = -1, lastCTAt = 0, seekDeadline = 0;
 
 function $(id) {
@@ -1680,56 +1687,121 @@ function hideVideoLike() {
   if (canvas) canvas.classList.add("hidden");
 }
 
+function initKey(chunk) {
+  let h = chunk.length;
+  for (let i = 0; i < chunk.length; i += 97) h = (h * 31 + chunk[i]) >>> 0;
+  return h + ":" + chunk.length;
+}
+
+function sendAck() {
+  if (ws && ws.readyState === 1) {
+    try { ws.send(JSON.stringify({ type: "ack", frags: ackFrags, bytes: ackBytes })); } catch (e) { /* ignore */ }
+  }
+}
+
 function enqueue(kind, chunk) {
   if (kind === TYPE_INIT) {
+    const key = initKey(chunk);
+    if (haveInit && key === lastInitKey) return; // duplicate init: no-op
+    lastInitKey = key;
+    haveInit = false;
     pending = [{ kind: kind, chunk: chunk }];
+    pendingBytes = chunk.length;
     return;
   }
-  if (pending.length >= PENDING_CAP) {
-    const drop = pending.findIndex(function (p) { return p.kind !== TYPE_INIT; });
-    if (drop >= 0) pending.splice(drop, 1);
-    else pending.shift();
-  }
+  if (!haveInit && !pending.length) return; // fragment before init is undecodable
   pending.push({ kind: kind, chunk: chunk });
+  pendingBytes += chunk.length;
+  if (pending.length > PENDING_MAX || pendingBytes > PENDING_MAX_BYTES) {
+    // Appends stalled. Dropping a middle fragment corrupts decode;
+    // reconnecting resyncs with init plus the cached GOP at live edge.
+    pending = [];
+    pendingBytes = 0;
+    haveInit = false;
+    lastInitKey = "";
+    liveSeeked = false;
+    if (ws) { try { ws.close(); } catch (e) { /* ignore */ } }
+  }
 }
 
 function teardownMse() {
+  playerGen += 1; // stale socket handlers check this and stand down
   if (mseReconnectTimer) { clearTimeout(mseReconnectTimer); mseReconnectTimer = null; }
-  if (ws) { try { ws.close(); } catch (e) { /* ignore */ } ws = null; }
+  if (jpegReconnectTimer) { clearTimeout(jpegReconnectTimer); jpegReconnectTimer = null; }
+  if (watchdogTimer) { clearInterval(watchdogTimer); watchdogTimer = null; }
+  if (ws) {
+    try { ws.onclose = null; ws.onmessage = null; } catch (e) { /* ignore */ }
+    try { ws.close(); } catch (e) { /* ignore */ }
+    ws = null;
+  }
   if (sb) { try { sb.removeEventListener("updateend", pump); } catch (e) { /* ignore */ } }
   const video = $("stream-video");
   if (video) {
     video.removeEventListener("timeupdate", pruneBuffer);
     video.removeEventListener("error", onVideoError);
+    try { video.pause(); } catch (e) { /* ignore */ }
     if (video.src && video.src.indexOf("blob:") === 0) {
-      try { URL.revokeObjectURL(video.src); } catch (e) { /* ignore */ }
+      const old = video.src;
+      video.removeAttribute("src");
+      try { URL.revokeObjectURL(old); } catch (e) { /* ignore */ }
     }
+    if (video.srcObject) video.srcObject = null;
+    try { video.playbackRate = 1; } catch (e) { /* ignore */ }
   }
-  sb = null; ms = null; pending = []; liveSeeked = false;
+  sb = null; ms = null; pending = []; pendingBytes = 0; liveSeeked = false;
+  haveInit = false; lastInitKey = ""; quotaRetried = false;
 }
 
-function safeAppend(chunk) {
+function bufferedEnd() {
+  if (!sb || !sb.buffered.length) return 0;
+  return sb.buffered.end(sb.buffered.length - 1);
+}
+
+function evictBehind(keepS) {
+  const video = $("stream-video");
+  if (!sb || sb.updating || !video || !sb.buffered.length) return false;
+  const start = sb.buffered.start(0);
+  const cut = video.currentTime - keepS;
+  if (cut > start + 2) {
+    try { sb.remove(start, cut); return true; } catch (e) { /* ignore */ }
+  }
+  return false;
+}
+
+function safeAppend(item) {
   try {
-    sb.appendBuffer(chunk);
+    sb.appendBuffer(item.chunk);
+    if (item.kind === TYPE_INIT) haveInit = true;
+    quotaRetried = false;
   } catch (e) {
+    if (e && e.name === "QuotaExceededError" && !quotaRetried) {
+      quotaRetried = true;
+      pending.unshift(item);
+      pendingBytes += item.chunk.length;
+      if (!evictBehind(1)) rebuildMse();
+      return;
+    }
     rebuildMse();
   }
 }
 
 function handleNewStream() {
   try {
-    if (sb.buffered.length) sb.remove(0, sb.buffered.end(sb.buffered.length - 1));
+    if (sb.buffered.length) sb.remove(0, bufferedEnd());
   } catch (e) { /* ignore */ }
   liveSeeked = false;
   const video = $("stream-video");
-  if (video) video.currentTime = 0;
+  if (video) {
+    video.currentTime = 0;
+    try { video.playbackRate = 1; } catch (e) { /* ignore */ }
+  }
 }
 
 function maybeLiveSeek() {
   const video = $("stream-video");
   if (!sb || !sb.buffered.length || !video) return;
   const start = sb.buffered.start(0);
-  const end = sb.buffered.end(sb.buffered.length - 1);
+  const end = bufferedEnd();
   if (end - start < 0.05) return;
   // Capture PTS can be hours in; playing at t=0 is a black screen.
   if (!liveSeeked || video.currentTime < start - 0.25) {
@@ -1742,72 +1814,104 @@ function maybeLiveSeek() {
 
 function catchUp() {
   const video = $("stream-video");
-  if (!sb || !sb.buffered.length || !video) return;
-  const end = sb.buffered.end(sb.buffered.length - 1);
-  const lead = end - video.currentTime;
-  if (lead > CATCHUP_LEAD_S) video.playbackRate = CATCHUP_RATE;
-  else if (lead < 0.35) video.playbackRate = 1.0;
+  if (!sb || !sb.buffered.length || !video || !liveSeeked) return;
+  const lead = bufferedEnd() - video.currentTime;
+  if (lead > 1.6) video.playbackRate = 1.15;
+  else if (lead > CATCHUP_LEAD_S) video.playbackRate = CATCHUP_RATE;
+  else if (lead < 0.35) video.playbackRate = 0.97;
+  else video.playbackRate = 1.0;
 }
 
 function watchPlayback() {
   const video = $("stream-video");
-  if (!sb || !sb.buffered.length || !video) return;
+  if (!video) return;
   const now = typeof performance !== "undefined" ? performance.now() : 0;
+  if (typeof document !== "undefined" && document.hidden) return;
+  if (video.paused && liveSeeked) video.play().catch(function () {});
+  if (lastFragAt && Date.now() - lastFragAt > 4000 && ws && ws.readyState === 1) {
+    lastFragAt = Date.now();
+    try { ws.close(); } catch (e) { /* ignore */ } // silent stall: resync
+    return;
+  }
+  if (!sb || !sb.buffered.length) return;
   const ct = video.currentTime;
-  const end = sb.buffered.end(sb.buffered.length - 1);
+  const end = bufferedEnd();
   if (video.seeking) {
     if (seekDeadline && now > seekDeadline) {
-      video.currentTime = sb.buffered.start(0) + 0.05;
+      // Seek to the live edge of the last range, never back to the start.
+      video.currentTime = Math.max(sb.buffered.start(sb.buffered.length - 1), end - LIVE_EDGE_S);
       seekDeadline = now + 1500;
     }
     return;
   }
+  const lead = end - ct;
+  let inGap = true;
+  for (let i = 0; i < sb.buffered.length; i++) {
+    if (ct >= sb.buffered.start(i) - 0.05 && ct <= sb.buffered.end(i)) inGap = false;
+  }
+  if (liveSeeked && (lead > 3 || (inGap && lead > 0.3))) {
+    video.currentTime = Math.max(sb.buffered.start(sb.buffered.length - 1), end - LIVE_EDGE_S);
+    seekDeadline = now + 1500;
+    lastCT = -1;
+    return;
+  }
   if (ct === lastCT) {
-    if (now - lastCTAt > 2000 && end - ct > 0.8) {
-      video.currentTime = Math.max(sb.buffered.start(0), end - LIVE_EDGE_S);
+    if (now - lastCTAt > 1500 && lead > 0.8) {
+      video.currentTime = Math.max(sb.buffered.start(sb.buffered.length - 1), end - LIVE_EDGE_S);
       seekDeadline = now + 1500;
+      lastCTAt = now;
     }
   } else {
     lastCT = ct;
     lastCTAt = now;
   }
   catchUp();
+  evictBehind(5);
 }
 
 function pruneBuffer() {
-  const video = $("stream-video");
-  if (!sb || sb.updating || !video || !video.buffered.length) return;
-  if (video.currentTime > 1) {
-    try { sb.remove(0, video.currentTime - 1); } catch (e) { /* ignore */ }
-  }
+  evictBehind(5);
 }
 
 function pump() {
   if (!sb || sb.updating) return;
   maybeLiveSeek();
-  watchPlayback();
-  if (pending.length) {
-    const item = pending.shift();
-    if (item.kind === TYPE_INIT) {
-      handleNewStream();
-      if (sb.buffered.length) { pending.unshift(item); return; }
-    }
-    safeAppend(item.chunk);
+  if (evictBehind(5)) return; // updateend re-enters pump
+  if (!pending.length) return;
+  const item = pending[0];
+  if (item.kind === TYPE_INIT && sb.buffered.length) {
+    handleNewStream();
+    return; // updateend re-enters; init appends on a clean buffer
   }
+  pending.shift();
+  pendingBytes -= item.chunk.length;
+  safeAppend(item);
 }
 
 function onVideoError() {
   if (ms && $("stream-video") && $("stream-video").error) rebuildMse();
 }
 
+let rebuilds = 0;
 function rebuildMse() {
-  showStreamError("stream error — reconnecting");
+  rebuilds += 1;
+  showStreamError("stream error, reconnecting");
+  if (rebuilds > 3) {
+    const delay = Math.min(15000, 500 * Math.pow(2, rebuilds - 3));
+    teardownMse();
+    mseReconnectTimer = setTimeout(function () {
+      mseReconnectTimer = null;
+      startMse();
+    }, delay / 2 + Math.random() * (delay / 2));
+    return;
+  }
   startMse();
 }
 
 function scheduleMseReconnect() {
   if (mseReconnectTimer) return;
-  const delay = Math.min(1000 * Math.pow(2, Math.min(wsFails, 3)), 8000);
+  const base = Math.min(500 * Math.pow(2, Math.min(wsFails, 5)), 15000);
+  const delay = base / 2 + Math.random() * (base / 2);
   mseReconnectTimer = setTimeout(function () {
     mseReconnectTimer = null;
     startMse();
@@ -1906,13 +2010,21 @@ function onWsMessage(ev) {
   const buf = new Uint8Array(ev.data);
   if (!buf.length) return;
   const type = buf[0];
-  const payload = buf.slice(1);
+  const payload = buf.subarray(1); // view, not a copy
   if (type === TYPE_SNAP) return;
   if (type === TYPE_JPEG) {
     drawJpeg(payload);
     return;
   }
   if (type === TYPE_INIT || type === TYPE_FRAG) {
+    if (type === TYPE_FRAG) {
+      ackFrags += 1;
+      ackBytes += payload.length + 1;
+      lastFragAt = Date.now();
+      wsFails = 0;
+      rebuilds = 0;
+      if (ackFrags % 5 === 0) sendAck();
+    }
     enqueue(type, payload);
     pump();
   }
@@ -1990,19 +2102,24 @@ function connectWsForMse() {
     showStreamError("WebSocket unsupported");
     return;
   }
+  const gen = playerGen;
+  let sock;
   try {
-    ws = new WebSocket(wsUrl());
+    sock = new WebSocket(wsUrl());
   } catch (e) {
     wsFails += 1;
     scheduleMseReconnect();
     return;
   }
-  ws.binaryType = "arraybuffer";
-  ws.onopen = function () { wsFails = 0; };
-  ws.onmessage = onWsMessage;
-  ws.onerror = function () { wsFails += 1; };
-  ws.onclose = function () {
+  ws = sock;
+  sock.binaryType = "arraybuffer";
+  sock.onopen = function () { if (gen === playerGen) lastFragAt = Date.now(); };
+  sock.onmessage = function (ev) { if (gen === playerGen && ws === sock) onWsMessage(ev); };
+  sock.onerror = function () { if (gen === playerGen) wsFails += 1; };
+  sock.onclose = function () {
+    if (gen !== playerGen || ws !== sock) return; // stale socket stands down
     ws = null;
+    wsFails += 1;
     scheduleMseReconnect();
   };
 }
@@ -2017,19 +2134,19 @@ function onSourceOpen() {
   const audio = featureFlags().audio && !featureFlags().mjpeg;
   const candidates = hevc
     ? (audio
-        ? ['video/mp4; codecs="hvc1.1.6.L93.B0,mp4a.40.2"', 'video/mp4; codecs="hev1.1.6.L93.B0,mp4a.40.2"', 'video/mp4; codecs="hvc1.1.6.L93.B0"', "video/mp4"]
-        : ['video/mp4; codecs="hvc1.1.6.L93.B0"', 'video/mp4; codecs="hev1.1.6.L93.B0"', "video/mp4"])
+        ? ['video/mp4; codecs="hvc1.1.6.L153.B0,mp4a.40.2"', 'video/mp4; codecs="hev1.1.6.L153.B0,mp4a.40.2"', 'video/mp4; codecs="hvc1.1.6.L93.B0,mp4a.40.2"', "video/mp4"]
+        : ['video/mp4; codecs="hvc1.1.6.L153.B0"', 'video/mp4; codecs="hev1.1.6.L153.B0"', 'video/mp4; codecs="hvc1.1.6.L93.B0"', "video/mp4"])
     : (audio
         ? [
-            'video/mp4; codecs="avc1.64001F,mp4a.40.2"',
+            'video/mp4; codecs="avc1.640033,mp4a.40.2"',
             'video/mp4; codecs="avc1.640028,mp4a.40.2"',
-            'video/mp4; codecs="avc1.64001F"',
-            'video/mp4; codecs="avc1.640028"',
+            'video/mp4; codecs="avc1.64001F,mp4a.40.2"',
             "video/mp4",
           ]
         : [
-            'video/mp4; codecs="avc1.64001F"',
+            'video/mp4; codecs="avc1.640033"',
             'video/mp4; codecs="avc1.640028"',
+            'video/mp4; codecs="avc1.64001F"',
             'video/mp4; codecs="avc1.4D401F"',
             'video/mp4; codecs="avc1.42E01E"',
             "video/mp4",
@@ -2048,7 +2165,9 @@ function onSourceOpen() {
     showStreamError("SourceBuffer error: " + e.message);
     return;
   }
+  try { ms.duration = Infinity; } catch (e) { /* ignore */ }
   sb.addEventListener("updateend", pump);
+  sb.addEventListener("error", function () { rebuildMse(); });
   const video = $("stream-video");
   if (video) {
     video.addEventListener("timeupdate", pruneBuffer);
@@ -2073,9 +2192,17 @@ function startMse() {
   video.muted = true;
   video.disableRemotePlayback = true;
   ms = new MS();
-  video.src = URL.createObjectURL(ms);
+  if (window.ManagedMediaSource && ms instanceof window.ManagedMediaSource) {
+    video.srcObject = ms;
+  } else {
+    video.src = URL.createObjectURL(ms);
+  }
   ms.addEventListener("sourceopen", onSourceOpen);
   video.addEventListener("error", onVideoError);
+  const gen = playerGen;
+  watchdogTimer = setInterval(function () {
+    if (gen === playerGen) watchPlayback();
+  }, 250);
 }
 
 function drawJpeg(jpeg) {
@@ -2084,34 +2211,51 @@ function drawJpeg(jpeg) {
   canvas.classList.remove("hidden");
   const ctx = canvas.getContext("2d");
   if (!ctx || typeof createImageBitmap === "undefined") return;
+  if (drawJpeg._busy) return; // latest frame wins
+  drawJpeg._busy = true;
   createImageBitmap(new Blob([jpeg], { type: "image/jpeg" })).then(function (bmp) {
+    drawJpeg._busy = false;
     if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
       canvas.width = bmp.width;
       canvas.height = bmp.height;
     }
     ctx.drawImage(bmp, 0, 0);
     if (bmp.close) bmp.close();
-  }).catch(function () {});
+  }).catch(function () { drawJpeg._busy = false; });
 }
 
 function startJpegWs() {
   hideVideoLike();
   const canvas = $("stream-canvas");
   if (canvas) canvas.classList.remove("hidden");
-  if (ws) { try { ws.close(); } catch (e) { /* ignore */ } }
-  ws = new WebSocket(wsUrl());
-  ws.binaryType = "arraybuffer";
-  ws.onmessage = onWsMessage;
-  ws.onclose = function () { setTimeout(startJpegWs, 1000); };
+  const gen = playerGen;
+  if (ws) {
+    try { ws.onclose = null; ws.onmessage = null; } catch (e) { /* ignore */ }
+    try { ws.close(); } catch (e) { /* ignore */ }
+  }
+  const sock = new WebSocket(wsUrl());
+  ws = sock;
+  sock.binaryType = "arraybuffer";
+  sock.onmessage = function (ev) { if (gen === playerGen && ws === sock) onWsMessage(ev); };
+  sock.onclose = function () {
+    if (gen !== playerGen || ws !== sock) return;
+    ws = null;
+    jpegReconnectTimer = setTimeout(function () {
+      jpegReconnectTimer = null;
+      if (gen === playerGen) startJpegWs();
+    }, 1000);
+  };
 }
 
 function showMjpeg() {
+  playerMode = "mjpeg";
   teardownMse();
   hideVideoLike();
   if (typeof WebSocket !== "undefined") startJpegWs();
 }
 
 function showH264() {
+  playerMode = "h264";
   hideVideoLike();
   startMse();
 }
@@ -2475,8 +2619,13 @@ async function loadConfig() {
   mode = (cfg.encoder && cfg.encoder.mode) || "ffmpeg";
   fillConfigForm(cfg);
   syncFeatureUi();
-  if (mode === "mjpeg") showMjpeg();
-  else showH264();
+  // Restart the player only when the mode actually changed: an
+  // unrelated settings save must not tear down a healthy stream.
+  const want = mode === "mjpeg" ? "mjpeg" : "h264";
+  if (want !== playerMode) {
+    if (want === "mjpeg") showMjpeg();
+    else showH264();
+  }
 }
 
 function connectEvents() {
@@ -2488,12 +2637,23 @@ function connectEvents() {
   });
   eventSource.addEventListener("config-applied", function () { loadConfig(); });
   eventSource.onerror = function () {
-    eventSource.close();
+    if (eventSource) eventSource.close();
     eventSource = null;
+    setTimeout(connectEvents, 3000);
   };
 }
 
 function onReady() {
+  if (typeof document !== "undefined" && document.addEventListener) {
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) {
+        pending = [];
+        pendingBytes = 0; // never accumulate a stale backlog
+      } else if (playerMode === "h264") {
+        showH264(); // fresh init plus GOP at the live edge
+      }
+    });
+  }
   const bootToken = currentToken();
   if (bootToken && !getCookie("streamaid_token")) setCookie("streamaid_token", bootToken);
   const login = $("login-form");
@@ -2538,7 +2698,7 @@ function onReady() {
           credentials: "same-origin",
           body: JSON.stringify({ pin: pin }),
         }).then(function (r) { return r.json().then(function (b) { return { status: r.status, b: b }; }); }).then(function (x) {
-          if (x.status !== 200 || !x.b.session) {
+          if (x.status !== 200 || !x.b.ok) {
             if (t) {
               tryToken();
               return;
@@ -2546,8 +2706,7 @@ function onReady() {
             showLoginError(x.b.error || (x.status === 429 ? "too many tries" : "bad PIN or password"));
             return;
           }
-          setCookie("streamaid_session", x.b.session);
-          setCookie("streamaid_viewer", "1");
+          setCookie("streamaid_viewer", "1"); // session cookie is HttpOnly, set by server
           hideLogin();
           showH264();
         }).catch(function (err) {

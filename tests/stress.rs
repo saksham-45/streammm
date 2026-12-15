@@ -26,13 +26,21 @@ fn hub_publish_stays_under_frame_period_with_32_subscribers() {
         subs.push(hub.subscribe(8));
     }
     let payload = gop_payload();
+    hub.publish_unit(TYPE_INIT, payload.clone(), 1920, 1080);
     let n = 300; // 10 seconds at 30 fps
     let mut max = Duration::ZERO;
     let start = Instant::now();
-    for _ in 0..n {
+    for i in 0..n {
         let t = Instant::now();
         hub.publish_unit(TYPE_FRAG, payload.clone(), 1920, 1080);
         max = max.max(t.elapsed());
+        if i % 5 == 4 {
+            // Subscribers consume like real viewers; an undrained queue
+            // correctly resyncs to keyframe instead of holding stale video.
+            for sub in subs.iter() {
+                while sub.try_recv().is_some() {}
+            }
+        }
     }
     let mean = start.elapsed() / n;
     assert!(
@@ -43,25 +51,47 @@ fn hub_publish_stays_under_frame_period_with_32_subscribers() {
         max < FRAME_PERIOD,
         "worst publish {max:?} exceeded one 30 fps frame"
     );
+    hub.publish_unit(TYPE_FRAG, payload.clone(), 1920, 1080);
     let got = subs[0].try_recv().is_some();
     assert!(got);
     drop(subs);
 }
 
 #[test]
-fn hub_drop_oldest_under_backpressure() {
+fn hub_overflow_drops_to_keyframe_not_middle_fragments() {
+    // Dropping an arbitrary dependent fragment corrupts decode until the
+    // next IDR. Overflow must clear the stale queue and resume only at
+    // a keyframe (here: the first fragment after a fresh init).
     let hub = Hub::new();
     let slow = hub.subscribe(2);
     let payload = gop_payload();
+    hub.publish_unit(TYPE_INIT, payload.clone(), 1920, 1080);
     for i in 0..100u32 {
         hub.publish_unit(TYPE_FRAG, payload.clone(), i, 0);
     }
-    let a = slow.try_recv().unwrap();
-    let b = slow.try_recv().unwrap();
-    assert!(slow.try_recv().is_none());
-    // last two publishes win
-    assert_eq!(a.width, 98);
-    assert_eq!(b.width, 99);
+    let mut got = Vec::new();
+    while let Some(m) = slow.try_recv() {
+        got.push((m.kind, m.width));
+    }
+    // Overflow cleared the stale queue whole: survivors, if any, are a
+    // prefix of the stream, never a decapitated tail starting mid-GOP.
+    if !got.is_empty() {
+        assert_eq!(got.first().map(|g| g.0), Some(TYPE_INIT));
+        for (i, g) in got.iter().skip(1).enumerate() {
+            assert_eq!(g.0, TYPE_FRAG);
+            assert_eq!(
+                g.1, i as u32,
+                "survivors must be contiguous from the keyframe"
+            );
+        }
+    }
+    // Resync: a fresh init plus keyframe reaches the slow subscriber.
+    hub.publish_unit(TYPE_INIT, payload.clone(), 1920, 1080);
+    hub.publish_unit(TYPE_FRAG, payload.clone(), 1000, 0);
+    let init = slow.try_recv().expect("resync init");
+    assert_eq!(init.kind, TYPE_INIT);
+    let key = slow.try_recv().expect("resync keyframe");
+    assert_eq!(key.width, 1000);
 }
 
 #[test]
@@ -128,10 +158,7 @@ fn mp4_framer_handles_init_plus_60_fragments_in_one_push() {
         other => panic!("{other:?}"),
     }
     assert!(matches!(units[1], Unit::Fragment(_)));
-    assert!(
-        dt < FRAME_PERIOD,
-        "framing 60 fragments took {dt:?}"
-    );
+    assert!(dt < FRAME_PERIOD, "framing 60 fragments took {dt:?}");
 }
 
 /// Rebuild a lavfi command that keeps the shipped encoder/mux flags (not a second encoder).
@@ -193,10 +220,7 @@ fn ffmpeg_1080p30_encode_is_realtime_and_frames_as_fmp4() {
 
     let mut fr = Mp4Framer::new();
     let units = fr.push(&out.stdout);
-    let inits = units
-        .iter()
-        .filter(|u| matches!(u, Unit::Init(_)))
-        .count();
+    let inits = units.iter().filter(|u| matches!(u, Unit::Init(_))).count();
     let frags = units
         .iter()
         .filter(|u| matches!(u, Unit::Fragment(_)))
@@ -243,11 +267,16 @@ async fn sixteen_websocket_clients_keep_up_at_30fps_burst() {
         clients.push(ws);
     }
 
-    let n_pub = 60u32; // 2 seconds at 30 fps
+    // 60 fragments in GOPs of 5 (100 ms fragments, 0.5 s keyframe
+    // interval): a burst past the queue cap resyncs at the next GOP
+    // instead of corrupting decode with a dropped middle fragment.
     let payload = gop_payload();
     let t = Instant::now();
-    for i in 0..n_pub {
-        hub.publish_unit(TYPE_FRAG, payload.clone(), i, 0);
+    for gop in 0..12u32 {
+        hub.publish_init(Bytes::from_static(b"init-bytes"), 1920, 1080);
+        for i in 0..5u32 {
+            hub.publish_unit(TYPE_FRAG, payload.clone(), gop * 5 + i, 0);
+        }
     }
     let publish_dt = t.elapsed();
     assert!(
@@ -255,7 +284,7 @@ async fn sixteen_websocket_clients_keep_up_at_30fps_burst() {
         "publishing 60 frames to 16 WS clients via hub took {publish_dt:?}"
     );
 
-    // Each client should have received init plus some fragments (drop-oldest cap is 8).
+    // Each client should have received init plus fragments, resyncing per GOP.
     for ws in clients.iter_mut() {
         let mut saw_init = false;
         let mut n = 0;

@@ -36,17 +36,94 @@ pub fn encode_frame(payload: &[u8], opcode: u8, masked: bool) -> Vec<u8> {
         out.push(b1);
         out.extend_from_slice(&(n as u64).to_be_bytes());
     }
-    let mut data = payload.to_vec();
     if masked {
         let mut key = [0u8; 4];
         let _ = getrandom::getrandom(&mut key);
         out.extend_from_slice(&key);
-        for (i, b) in data.iter_mut().enumerate() {
-            *b ^= key[i % 4];
-        }
+        out.extend(payload.iter().enumerate().map(|(i, b)| b ^ key[i % 4]));
+    } else {
+        out.extend_from_slice(payload);
     }
-    out.extend_from_slice(&data);
     out
+}
+
+/// Frame header only, for vectored writes that send the payload `Bytes`
+/// without copying it into a fresh frame buffer.
+pub fn frame_header(payload_len: usize, opcode: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10);
+    out.push(0x80 | (opcode & 0x0f));
+    if payload_len < 126 {
+        out.push(payload_len as u8);
+    } else if payload_len < 65536 {
+        out.push(126);
+        out.extend_from_slice(&(payload_len as u16).to_be_bytes());
+    } else {
+        out.push(127);
+        out.extend_from_slice(&(payload_len as u64).to_be_bytes());
+    }
+    out
+}
+
+/// Largest client-to-origin frame accepted. Viewer messages are JSON with
+/// 24 KB base64 chunks; 1 MiB is generous and stops memory DoS from a
+/// single incomplete frame header claiming gigabytes.
+pub const MAX_CLIENT_FRAME: usize = 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum FrameError {
+    Incomplete,
+    TooLarge,
+    Unmasked,
+    Fragmented,
+}
+
+/// Decode one client frame with RFC 6455 enforcement: client frames must
+/// be masked, control frames are short, fragmentation is rejected rather
+/// than silently dropped, and declared length is capped before buffering.
+pub fn decode_client_frame(buf: &[u8]) -> Result<(u8, Vec<u8>, usize), FrameError> {
+    if buf.len() < 2 {
+        return Err(FrameError::Incomplete);
+    }
+    let fin = buf[0] & 0x80 != 0;
+    let opcode = buf[0] & 0x0f;
+    if !fin || opcode == OP_CONT {
+        return Err(FrameError::Fragmented);
+    }
+    if buf[1] & 0x80 == 0 {
+        return Err(FrameError::Unmasked);
+    }
+    let mut len = (buf[1] & 0x7f) as usize;
+    let mut i = 2usize;
+    if len == 126 {
+        if buf.len() < 4 {
+            return Err(FrameError::Incomplete);
+        }
+        len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+        i = 4;
+    } else if len == 127 {
+        if buf.len() < 10 {
+            return Err(FrameError::Incomplete);
+        }
+        let n = u64::from_be_bytes(buf[2..10].try_into().unwrap());
+        len = usize::try_from(n).map_err(|_| FrameError::TooLarge)?;
+        i = 10;
+    }
+    if len > MAX_CLIENT_FRAME || (opcode >= OP_CLOSE && len > 125) {
+        return Err(FrameError::TooLarge);
+    }
+    if buf.len() < i + 4 {
+        return Err(FrameError::Incomplete);
+    }
+    let mask: [u8; 4] = buf[i..i + 4].try_into().unwrap();
+    i += 4;
+    if buf.len() < i + len {
+        return Err(FrameError::Incomplete);
+    }
+    let mut payload = buf[i..i + len].to_vec();
+    for (k, b) in payload.iter_mut().enumerate() {
+        *b ^= mask[k % 4];
+    }
+    Ok((opcode, payload, i + len))
 }
 
 /// Returns `(opcode, payload, consumed)`. `opcode` is `None` if incomplete.
@@ -69,7 +146,7 @@ pub fn decode_frame(buf: &[u8]) -> (Option<u8>, Vec<u8>, usize) {
             return (None, Vec::new(), 0);
         }
         let n = u64::from_be_bytes(buf[2..10].try_into().unwrap());
-        len = n as usize;
+        len = usize::try_from(n).unwrap_or(usize::MAX);
         i = 10;
     }
     let mut mask = [0u8; 4];
@@ -80,7 +157,7 @@ pub fn decode_frame(buf: &[u8]) -> (Option<u8>, Vec<u8>, usize) {
         mask.copy_from_slice(&buf[i..i + 4]);
         i += 4;
     }
-    if buf.len() < i + len {
+    if len > buf.len() || buf.len() < i + len {
         return (None, Vec::new(), 0);
     }
     let mut payload = buf[i..i + len].to_vec();
@@ -104,7 +181,10 @@ mod tests {
 
     #[test]
     fn unmasked_binary_roundtrip() {
-        let payload = [1u8].into_iter().chain(b"moofxxxx".iter().copied()).collect::<Vec<_>>();
+        let payload = [1u8]
+            .into_iter()
+            .chain(b"moofxxxx".iter().copied())
+            .collect::<Vec<_>>();
         let wire = encode_frame(&payload, OP_BIN, false);
         let (op, data, n) = decode_frame(&wire);
         assert_eq!(op, Some(OP_BIN));

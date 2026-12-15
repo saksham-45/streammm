@@ -1,14 +1,13 @@
 import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { isPublicEdge, tokenOk } from "../src/index";
-import { sha256hex, type Env } from "../src/room";
+import { isKeyframeFragment, sha256hex, videoTrackIds, type Env } from "../src/room";
 
 async function openPublish(room?: string): Promise<WebSocket> {
   const u = new URL("https://example.com/publish");
-  u.searchParams.set("token", "secret");
   if (room) u.searchParams.set("room", room);
   const res = await SELF.fetch(u.toString(), {
-    headers: { Upgrade: "websocket" },
+    headers: { Upgrade: "websocket", Authorization: "Bearer secret" },
   });
   expect(res.status).toBe(101);
   const ws = res.webSocket;
@@ -32,9 +31,16 @@ async function redeem(pin: string, room?: string): Promise<string> {
     body: JSON.stringify({ pin }),
   });
   expect(res.status).toBe(200);
-  const body = await res.json<{ session: string }>();
-  expect(body.session).toBeTruthy();
-  return body.session;
+  const body = await res.json<{ ok: boolean; session?: string }>();
+  expect(body.ok).toBe(true);
+  expect(body.session).toBeUndefined(); // cookie-only: never in the body
+  const cookie = res.headers.get("set-cookie") ?? "";
+  expect(cookie).toContain("HttpOnly");
+  expect(cookie).toContain("Secure");
+  expect(cookie).toContain("SameSite=Strict");
+  const m = cookie.match(/streamaid_session=([0-9a-f]+)/);
+  expect(m).toBeTruthy();
+  return m![1];
 }
 
 async function openWatch(session: string, room?: string): Promise<WebSocket> {
@@ -123,7 +129,7 @@ describe("StreamRoom", () => {
     view.close();
   });
 
-  it("late viewer receives cached init then latest fragment", async () => {
+  it("late viewer receives cached init then the cached GOP", async () => {
     const { pub, session } = await viewerSession("late");
     pub.send(new Uint8Array([1, 1, 1]));
     pub.send(new Uint8Array([2, 2, 2]));
@@ -754,7 +760,7 @@ describe("StreamRoom", () => {
     pub.close();
   });
 
-  it("redeemed PIN session lasts a day", async () => {
+  it("redeemed PIN session lasts four hours", async () => {
     const pub = await openPublish("day-session");
     await installPin(pub, "123456");
     const u = new URL("https://example.com/api/otp/redeem");
@@ -766,9 +772,9 @@ describe("StreamRoom", () => {
     });
     expect(res.status).toBe(200);
     const body = await res.json<{ session: string; expires_in_s: number }>();
-    expect(body.expires_in_s).toBe(86400);
+    expect(body.expires_in_s).toBe(14400);
     const cookie = res.headers.get("set-cookie") ?? "";
-    expect(cookie).toMatch(/Max-Age=86400/);
+    expect(cookie).toMatch(/Max-Age=14400/);
     pub.close();
   });
 
@@ -828,8 +834,8 @@ describe("StreamRoom", () => {
       body: JSON.stringify({ pin: "123456" }),
     });
     expect(ok.status).toBe(200);
-    const okBody = await ok.json<{ session: string }>();
-    expect(okBody.session).toBeTruthy();
+    const okBody = await ok.json<{ ok: boolean }>();
+    expect(okBody.ok).toBe(true);
     const cookie = ok.headers.get("set-cookie") ?? "";
     expect(cookie).toContain("streamaid_session=");
     pub.close();
@@ -854,8 +860,9 @@ describe("StreamRoom", () => {
     view.close();
   });
 
-  it("forwards watcher quality presets without requiring remote control", async () => {
+  it("forwards quality presets only from the controller", async () => {
     const { pub, session } = await viewerSession("quality-preset");
+    pub.send(JSON.stringify({ type: "flags", control: true, ai: false }));
     await new Promise((r) => setTimeout(r, 30));
     const view = await openWatch(session, "quality-preset");
     const got = new Promise<string>((resolve) => {
@@ -863,6 +870,8 @@ describe("StreamRoom", () => {
         if (typeof ev.data === "string" && ev.data.includes("quality")) resolve(ev.data);
       });
     });
+    view.send(JSON.stringify({ type: "control", action: "move", x: 1, y: 1 }));
+    await new Promise((r) => setTimeout(r, 30));
     view.send(JSON.stringify({ type: "quality", preset: "speed" }));
     const raw = await Promise.race([
       got,
@@ -902,7 +911,7 @@ describe("StreamRoom", () => {
     ]);
     const msg = JSON.parse(raw) as { type: string; session?: string };
     expect(msg.type).toBe("revoke");
-    expect(msg.session).toBe(session);
+    expect(msg.session).toBe(await sha256hex(session));
     pub.close();
   });
 
@@ -927,8 +936,8 @@ describe("StreamRoom", () => {
       body: JSON.stringify({ pin: password }),
     });
     expect(ok.status).toBe(200);
-    const body = await ok.json<{ session: string }>();
-    expect(body.session).toBeTruthy();
+    const body = await ok.json<{ ok: boolean }>();
+    expect(body.ok).toBe(true);
     pub.close();
   });
 
@@ -988,5 +997,60 @@ describe("StreamRoom", () => {
     await jsonError(await cu("/api/ask", JSON.stringify({ question: 1 })), 400);
 
     pub.close();
+  });
+
+  it("redeems a PIN against the HMAC verifier, not a raw hash", async () => {
+    const pub = await openPublish("hmac-pin");
+    const pin = "654321";
+    const hash = await sha256hex(pin);
+    const enc = new TextEncoder();
+    const key = await crypto.subtle.importKey(
+      "raw", enc.encode("secret"), { name: "HMAC", hash: "SHA-256" }, false, ["sign"],
+    );
+    const sig = await crypto.subtle.sign("HMAC", key, enc.encode(hash));
+    const pin_hmac = [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    pub.send(JSON.stringify({ type: "otp", hash: "", pin_hmac, exp: Date.now() + 300_000 }));
+    await new Promise((r) => setTimeout(r, 30));
+    const session = await redeem(pin, "hmac-pin");
+    expect(session).toBeTruthy();
+    pub.close();
+  });
+
+  it("does not serve a stale cached stream after the publisher drops", async () => {
+    const { pub, session } = await viewerSession("stale-cache");
+    pub.send(new Uint8Array([1, 1, 1]));
+    pub.send(new Uint8Array([2, 2, 2]));
+    await new Promise((r) => setTimeout(r, 50));
+    pub.close();
+    await new Promise((r) => setTimeout(r, 100));
+    const view = await openWatch(session, "stale-cache");
+    const binary: number[][] = [];
+    view.addEventListener("message", (ev) => {
+      if (ev.data instanceof ArrayBuffer) binary.push(Array.from(new Uint8Array(ev.data)));
+    });
+    await new Promise((r) => setTimeout(r, 300));
+    expect(binary.length).toBe(0);
+    view.close();
+  });
+
+  it("keyframe parser ignores audio sync samples", () => {
+    const box = (typ: string, payload: number[]): number[] => {
+      const size = 8 + payload.length;
+      return [(size >>> 24) & 255, (size >>> 16) & 255, (size >>> 8) & 255, size & 255,
+        ...[...typ].map((c) => c.charCodeAt(0)), ...payload];
+    };
+    const be = (n: number) => [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255];
+    const traf = (track: number, flags: number) =>
+      box("traf", [
+        ...box("tfhd", [...be(0x020000), ...be(track), ...be(flags)]),
+        ...box("trun", [...be(0x000004), ...be(1), ...be(flags)]),
+      ]);
+    const sync = (2 << 24);
+    const nonSync = (1 << 24) | (1 << 16);
+    const audioOnly = new Uint8Array([2, ...box("moof", [...box("mfhd", be(1)), ...traf(2, sync), ...traf(1, nonSync)])]);
+    expect(isKeyframeFragment(audioOnly, [1])).toBe(false);
+    const videoKey = new Uint8Array([2, ...box("moof", [...box("mfhd", be(1)), ...traf(1, sync)])]);
+    expect(isKeyframeFragment(videoKey, [1])).toBe(true);
+    expect(videoTrackIds(new Uint8Array([1, 2, 3]))).toEqual([]);
   });
 });

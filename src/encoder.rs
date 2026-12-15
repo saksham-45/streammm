@@ -47,7 +47,13 @@ pub fn capture_wants_audio(cfg: &Config, sysname: &str) -> bool {
     cfg.capture.audio && cfg.encoder.mode != "mjpeg" && sysname == "Darwin"
 }
 
-fn input_part(sysname: &str, input_id: &str, fps: u32, audio: bool, audio_input: &str) -> Vec<String> {
+fn input_part(
+    sysname: &str,
+    input_id: &str,
+    fps: u32,
+    audio: bool,
+    audio_input: &str,
+) -> Vec<String> {
     match sysname {
         "Darwin" => vec![
             "-f".into(),
@@ -204,6 +210,8 @@ pub fn build_ffmpeg_argv(
     ]);
     if audio {
         argv.extend([
+            "-af".into(),
+            "aresample=async=1".into(),
             "-c:a".into(),
             "aac".into(),
             "-b:a".into(),
@@ -219,6 +227,11 @@ pub fn build_ffmpeg_argv(
         "mp4".into(),
         "-movflags".into(),
         "frag_keyframe+empty_moov+default_base_moof".into(),
+        // Fragment every 100 ms, keyframe every GOP. Fragmenting only on
+        // keyframes made the whole 0.5 s GOP the minimum latency: nothing
+        // could leave the origin or be appended to MSE until it closed.
+        "-frag_duration".into(),
+        "100000".into(),
         "pipe:1".into(),
     ]);
     argv
@@ -298,7 +311,10 @@ mod tests {
         assert!(joined.contains("low_delay"), "{joined}");
         assert!(joined.contains("lanczos"), "{joined}");
         assert!(joined.contains("min(3840\\,iw"), "{joined}");
-        assert!(!joined.contains("40000k"), "2s VBV must not appear: {joined}");
+        assert!(
+            !joined.contains("40000k"),
+            "2s VBV must not appear: {joined}"
+        );
         assert!(!joined.contains("libx264"), "{joined}");
         let vf = flag_after(&argv, "-vf").unwrap();
         assert!(vf.contains("fps=30"), "{vf}");

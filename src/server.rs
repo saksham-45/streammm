@@ -6,16 +6,17 @@ use crate::computer_use::{self, ActionModel};
 use crate::config::{self, Config};
 use crate::files::{FolderZip, Inbox};
 use crate::headers::stream_header_map;
-use crate::hub::Hub;
+use crate::hub::{Hub, KIND_MEDIA};
 use crate::input::{self, FakeInjector, Injector};
 use crate::otp::{hex_encode, Clock, OtpGate, RealClock, RedeemError, SESSION_TTL};
 use crate::power::{self, FakePower, PowerGuard};
-use crate::protocol::{pack_media, TYPE_FRAG, TYPE_INIT, TYPE_JPEG, TYPE_SNAP};
+use crate::protocol::{TYPE_FRAG, TYPE_INIT, TYPE_JPEG};
 use crate::publisher::Publisher;
 use crate::record::Recorder;
 use crate::voice::{self, FakeDuck, FakeVoice, MicDuck, VoiceSink};
 use crate::ws::{
-    accept_key, decode_frame, encode_frame, OP_BIN, OP_CLOSE, OP_PING, OP_PONG, OP_TEXT,
+    accept_key, decode_client_frame, encode_frame, frame_header, FrameError, OP_BIN, OP_CLOSE,
+    OP_PING, OP_PONG, OP_TEXT,
 };
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -47,7 +48,7 @@ fn chat_now_ms() -> u64 {
         .as_millis() as u64
 }
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::{BroadcastStream, ReceiverStream};
 
@@ -94,17 +95,16 @@ fn zip_download_response(zip: FolderZip) -> Response {
             buf: Vec::with_capacity(64 * 1024),
         };
         if let Err(err) = zip.write_to(&mut w) {
-            let _ = tx.blocking_send(Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                err,
-            )));
+            let _ = tx.blocking_send(Err(std::io::Error::new(std::io::ErrorKind::Other, err)));
             return;
         }
         let _ = w.flush();
     });
     let mut res = Response::new(Body::from_stream(ReceiverStream::new(rx)));
-    res.headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/zip"),
+    );
     if let Ok(v) = HeaderValue::from_str(&disp) {
         res.headers_mut().insert(header::CONTENT_DISPOSITION, v);
     }
@@ -156,6 +156,7 @@ pub struct App {
     pub duck: Arc<dyn MicDuck>,
     pub fake_duck: FakeDuck,
     last_voice: Mutex<Option<Instant>>,
+    login_fails: Mutex<(u32, Option<Instant>)>,
     pub power: Arc<dyn PowerGuard>,
     pub fake_power: FakePower,
 }
@@ -321,10 +322,10 @@ impl App {
     ) -> Arc<Self> {
         let hub = Hub::new();
         let capture = Capture::new(hub.clone());
-        let (inbound_tx, inbound_rx) = mpsc::channel::<String>(2048);
+        let (inbound_tx, inbound_rx) = mpsc::channel::<String>(256);
         let publisher = Publisher::new(hub.clone(), cfg.clone(), inbound_tx);
         let (events, _) = tokio::sync::broadcast::channel(128);
-        let (clip_tx, _) = tokio::sync::broadcast::channel(2048);
+        let (clip_tx, _) = tokio::sync::broadcast::channel(512);
         let inbox_dir = cfg_path
             .parent()
             .map(|p| p.join("inbox"))
@@ -364,6 +365,7 @@ impl App {
             duck,
             fake_duck,
             last_voice: Mutex::new(None),
+            login_fails: Mutex::new((0, None)),
             power,
             fake_power,
         });
@@ -372,7 +374,7 @@ impl App {
         let rec = app.recorder.clone();
         let rec_hub = app.hub.clone();
         tokio::spawn(async move {
-            let sub = rec_hub.subscribe(48);
+            let sub = rec_hub.subscribe_kinds(48, KIND_MEDIA);
             loop {
                 let Some(m) = sub.recv().await else { break };
                 rec.write_unit(m.kind, &m.data);
@@ -413,8 +415,7 @@ impl App {
         let devices = self.refresh_displays();
         let infos: Vec<input::DisplayInfo> = devices.iter().map(Device::as_info).collect();
         if let Some(d) = input::pick_display(input, &infos) {
-            self.injector
-                .set_display_rect(d.x, d.y, d.width, d.height);
+            self.injector.set_display_rect(d.x, d.y, d.width, d.height);
         }
     }
 
@@ -439,15 +440,33 @@ impl App {
 
     pub fn push_otp_wire(&self) {
         let unattended = self.otp.unattended_hash();
-        if let Some((hash, exp)) = self.otp.wire_payload() {
-            self.publisher.push_wire(
+        // Verifiers sent to the Worker are HMACs keyed by STREAM_TOKEN so
+        // a leaked verifier cannot be brute-forced over the PIN space.
+        // Deploy the Worker first: it accepts both, then prefers HMAC.
+        let key = {
+            let cfg = self.cfg.lock();
+            let from_url = config::url_token(&cfg.cloudflare.publish_url);
+            if !from_url.is_empty() {
+                from_url
+            } else {
+                cfg.token.clone()
+            }
+        };
+        let (hash, exp) = self.otp.wire_payload().unwrap_or_default();
+        if !hash.is_empty() || !unattended.is_empty() {
+            let wire = if key.is_empty() {
                 json!({"type": "otp", "hash": hash, "exp": exp, "unattended": unattended})
-                    .to_string(),
-            );
-        } else if !unattended.is_empty() {
-            self.publisher.push_wire(
-                json!({"type": "otp", "hash": "", "exp": 0, "unattended": unattended}).to_string(),
-            );
+            } else {
+                json!({
+                    "type": "otp",
+                    "hash": "",
+                    "exp": exp,
+                    "unattended": "",
+                    "pin_hmac": if hash.is_empty() { String::new() } else { crate::otp::hmac_sha256_hex(&key, &hash) },
+                    "unattended_hmac": if unattended.is_empty() { String::new() } else { crate::otp::hmac_sha256_hex(&key, &unattended) },
+                })
+            };
+            self.publisher.push_wire(wire.to_string());
         }
         let cfg = self.cfg.lock().clone();
         let audio = crate::encoder::capture_wants_audio(&cfg, crate::encoder::sysname());
@@ -505,11 +524,17 @@ impl App {
                 if !self.cfg.lock().control.ai_enabled {
                     return;
                 }
-                let task = v
+                let sess = v.get("session").and_then(|s| s.as_str()).unwrap_or("");
+                if !self.controller_ok(sess) {
+                    return;
+                }
+                let task: String = v
                     .get("task")
                     .and_then(|t| t.as_str())
                     .unwrap_or("")
-                    .to_string();
+                    .chars()
+                    .take(8000)
+                    .collect();
                 let app = self.clone();
                 tokio::spawn(async move {
                     let _ = app.run_computer_use(&task).await;
@@ -517,6 +542,10 @@ impl App {
             }
             "file" => {
                 if !self.cfg.lock().control.enabled {
+                    return;
+                }
+                let sess = v.get("session").and_then(|s| s.as_str()).unwrap_or("");
+                if !self.controller_ok(sess) {
                     return;
                 }
                 let action = v.get("action").and_then(|a| a.as_str()).unwrap_or("");
@@ -544,6 +573,10 @@ impl App {
                 if !self.cfg.lock().control.enabled {
                     return;
                 }
+                let sess = v.get("session").and_then(|s| s.as_str()).unwrap_or("");
+                if !self.controller_ok(sess) {
+                    return;
+                }
                 let id = v
                     .get("id")
                     .and_then(|s| s.as_str())
@@ -552,17 +585,30 @@ impl App {
                 self.select_display(id);
             }
             "revoke" => {
-                self.end_remote_session();
+                let sess = v.get("session").and_then(|s| s.as_str()).unwrap_or("");
+                if self.controller_ok(sess) {
+                    self.end_remote_session();
+                }
             }
             "quality" => {
-                let preset = v
-                    .get("preset")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("");
+                // Retuning the encoder restarts capture for everyone:
+                // host, or the current controller with control enabled.
+                let sess = v.get("session").and_then(|s| s.as_str()).unwrap_or("");
+                if !sess.is_empty() && !self.cfg.lock().control.enabled {
+                    return;
+                }
+                if !self.controller_ok(sess) {
+                    return;
+                }
+                let preset = v.get("preset").and_then(|s| s.as_str()).unwrap_or("");
                 self.apply_quality(preset);
             }
             "voice" => {
                 if !self.cfg.lock().control.voice {
+                    return;
+                }
+                let sess = v.get("session").and_then(|s| s.as_str()).unwrap_or("");
+                if !self.controller_ok(sess) {
                     return;
                 }
                 let b64 = v
@@ -634,7 +680,8 @@ impl App {
                 if !input::png_fits(size) {
                     *self.incoming_png.lock() = None;
                 } else {
-                    *self.incoming_png.lock() = Some((size, Vec::with_capacity(size.min(1024 * 1024))));
+                    *self.incoming_png.lock() =
+                        Some((size, Vec::with_capacity(size.min(1024 * 1024))));
                 }
                 Some(None)
             }
@@ -755,7 +802,8 @@ impl App {
 
     /// Push host pasteboard to watchers when it changes. No-op if control is off.
     pub fn poll_clipboard(&self) -> bool {
-        if !self.cfg.lock().control.enabled {
+        if !self.cfg.lock().control.enabled || self.controller.lock().is_none() {
+            // No remote session: do not read the host clipboard at all.
             return false;
         }
         let files = self.injector.clipboard_get_files();
@@ -906,6 +954,18 @@ impl App {
         });
     }
 
+    /// Empty session is the host/local UI. A remote session may only drive
+    /// file/display/voice/quality when it is (or there is no) controller.
+    fn controller_ok(&self, session: &str) -> bool {
+        if session.is_empty() {
+            return true;
+        }
+        match self.controller.lock().as_deref() {
+            None => true,
+            Some(cur) => cur == session,
+        }
+    }
+
     fn take_controller(&self, session: &str) -> bool {
         let mut g = self.controller.lock();
         let was_none = g.is_none();
@@ -918,7 +978,7 @@ impl App {
                 });
                 true
             }
-            Some(cur) if session.is_empty() || cur == session => true,
+            Some(cur) if cur == session || (session.is_empty() && cur == "anon") => true,
             Some(_) => false,
         };
         drop(g);
@@ -1098,7 +1158,9 @@ impl App {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                let _ = app.events.send(sse_pack("status", &app.status_json()));
+                if app.events.receiver_count() > 0 {
+                    let _ = app.events.send(sse_pack("status", &app.status_json()));
+                }
             }
         });
         let app = self.clone();
@@ -1157,7 +1219,9 @@ impl App {
             .route("/api/files/move", post(api_files_move))
             .route(
                 "/api/files",
-                get(api_files_list).post(api_files_put).delete(api_files_delete),
+                get(api_files_list)
+                    .post(api_files_put)
+                    .delete(api_files_delete),
             )
             .route("/api/files/download", get(api_files_download))
             .route("/api/recordings", get(api_recordings_list))
@@ -1346,8 +1410,40 @@ fn is_public(path: &str) -> bool {
     )
 }
 
+/// DNS-rebinding defense: a web page the host visits can resolve its own
+/// domain to 127.0.0.1 and POST to this origin. Browsers send that domain
+/// as Host, so only IP literals, localhost, the configured bind host, and
+/// the configured Cloudflare watch/publish hostnames are accepted.
+fn host_header_ok(app: &App, headers: &HeaderMap) -> bool {
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return true; // non-browser clients may omit Host
+    };
+    let name = host
+        .rsplit_once(':')
+        .filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit()))
+        .map(|(h, _)| h)
+        .unwrap_or(host)
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
+    if name == "localhost" || name.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    let cfg = app.cfg.lock();
+    if name == cfg.host.to_ascii_lowercase() {
+        return true;
+    }
+    for raw in [&cfg.cloudflare.watch_url, &cfg.cloudflare.publish_url] {
+        if let Ok(u) = url::Url::parse(raw) {
+            if u.host_str().is_some_and(|h| h.eq_ignore_ascii_case(&name)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn authorize(app: &App, headers: &HeaderMap, uri: &axum::http::Uri) -> bool {
-    host_ok(app, headers, uri)
+    host_header_ok(app, headers) && host_ok(app, headers, uri)
 }
 
 fn host_ok(app: &App, headers: &HeaderMap, uri: &axum::http::Uri) -> bool {
@@ -1381,6 +1477,9 @@ fn request_session(headers: &HeaderMap, query: &str) -> String {
 /// Empty host token keeps the historical open-dev mode (existing tests).
 /// The public Worker watch URL still rejects STREAM_TOKEN (session only).
 fn viewer_ok(app: &App, headers: &HeaderMap, uri: &axum::http::Uri) -> bool {
+    if !host_header_ok(app, headers) {
+        return false;
+    }
     let expected = app.cfg.lock().token.clone();
     if expected.is_empty() {
         return true;
@@ -1394,7 +1493,7 @@ fn viewer_ok(app: &App, headers: &HeaderMap, uri: &axum::http::Uri) -> bool {
 
 fn session_cookie(token: &str) -> HeaderValue {
     let v = format!(
-        "streamaid_session={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
+        "streamaid_session={}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}",
         percent_encode_cookie(token),
         SESSION_TTL.as_secs()
     );
@@ -1411,11 +1510,11 @@ fn token_auth_cookie(token: &str) -> HeaderValue {
 
 fn viewer_flag_cookie() -> HeaderValue {
     let v = format!(
-        "streamaid_viewer=1; Path=/; SameSite=Lax; Max-Age={}",
+        "streamaid_viewer=1; Path=/; SameSite=Strict; Max-Age={}",
         SESSION_TTL.as_secs()
     );
     HeaderValue::from_str(&v).unwrap_or_else(|_| {
-        HeaderValue::from_static("streamaid_viewer=1; Path=/; SameSite=Lax; Max-Age=86400")
+        HeaderValue::from_static("streamaid_viewer=1; Path=/; SameSite=Strict; Max-Age=14400")
     })
 }
 
@@ -1423,14 +1522,53 @@ fn json_err(code: StatusCode, msg: &str) -> Response {
     (code, Json(json!({"error": msg}))).into_response()
 }
 
-async fn ui_index() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], INDEX)
+fn asset_response(req: &Request, ctype: &'static str, body: &'static str) -> Response {
+    // ETag revalidation: repeat loads cost a 304 instead of re-shipping
+    // ~150 KB of JS, and a rebuilt origin is picked up immediately.
+    let etag = format!(
+        "\"{:x}\"",
+        Sha256::digest(body.as_bytes())[..8]
+            .iter()
+            .fold(0u64, |a, b| (a << 8) | *b as u64)
+    );
+    let not_modified = req
+        .headers()
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        == Some(etag.as_str());
+    let mut res = if not_modified {
+        let mut r = Response::new(Body::empty());
+        *r.status_mut() = StatusCode::NOT_MODIFIED;
+        r
+    } else {
+        Response::new(Body::from(body))
+    };
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, must-revalidate"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&etag) {
+        h.insert(header::ETAG, v);
+    }
+    h.insert(
+        "X-Content-Type-Options",
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert("Referrer-Policy", HeaderValue::from_static("no-referrer"));
+    h.insert("X-Frame-Options", HeaderValue::from_static("SAMEORIGIN"));
+    res
 }
-async fn ui_js() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "application/javascript")], APP_JS)
+
+async fn ui_index(req: Request) -> impl IntoResponse {
+    asset_response(&req, "text/html; charset=utf-8", INDEX)
 }
-async fn ui_css() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "text/css")], STYLE)
+async fn ui_js(req: Request) -> impl IntoResponse {
+    asset_response(&req, "application/javascript", APP_JS)
+}
+async fn ui_css(req: Request) -> impl IntoResponse {
+    asset_response(&req, "text/css", STYLE)
 }
 
 async fn api_status(State(app): State<Arc<App>>, req: Request) -> Response {
@@ -1466,6 +1604,33 @@ async fn api_config_post(State(app): State<Arc<App>>, req: Request) -> Response 
     let password = config::take_access_password(&mut patch);
     let old = app.cfg.lock().clone();
     let mut new_cfg = old.merge_patch(patch);
+    // GET /api/config redacts secrets; an empty secret in the patch means
+    // "keep the stored value", not "clear it".
+    if new_cfg.token.is_empty() {
+        new_cfg.token = old.token.clone();
+    }
+    if new_cfg.llm.api_key.is_empty() {
+        new_cfg.llm.api_key = old.llm.api_key.clone();
+    }
+    if !new_cfg.cloudflare.publish_url.is_empty()
+        && config::url_token(&new_cfg.cloudflare.publish_url).is_empty()
+    {
+        let old_token = config::url_token(&old.cloudflare.publish_url);
+        let same_endpoint = config::strip_url_token(&old.cloudflare.publish_url)
+            == config::strip_url_token(&new_cfg.cloudflare.publish_url);
+        if same_endpoint && !old_token.is_empty() {
+            let sep = if new_cfg.cloudflare.publish_url.contains('?') {
+                "&"
+            } else {
+                "?"
+            };
+            new_cfg.cloudflare.publish_url =
+                format!("{}{sep}token={old_token}", new_cfg.cloudflare.publish_url);
+        }
+    }
+    if let Err(e) = config::validate_publish_url(&new_cfg.cloudflare.publish_url) {
+        return json_err(StatusCode::BAD_REQUEST, &e);
+    }
     if let Err(e) = config::apply_unattended_password(&mut new_cfg, password) {
         return json_err(StatusCode::BAD_REQUEST, e);
     }
@@ -1491,6 +1656,11 @@ async fn api_config_post(State(app): State<Arc<App>>, req: Request) -> Response 
     } else {
         String::new()
     };
+    if old.access.password_hash != new_cfg.access.password_hash
+        || (old.control.enabled && !new_cfg.control.enabled)
+    {
+        app.otp.revoke_all_sessions();
+    }
     app.otp.set_unattended(unattended);
     if !new_cfg.control.record_sessions {
         app.recorder.stop();
@@ -1600,7 +1770,6 @@ fn otp_json(app: &App, st: &crate::otp::PinState) -> Value {
         "pin": st.pin,
         "exp": st.exp_unix_ms,
         "expires_in_s": ttl,
-        "hash": st.hash,
     })
 }
 
@@ -1651,8 +1820,10 @@ async fn api_otp_redeem(State(app): State<Arc<App>>, req: Request) -> Response {
     }
     match app.otp.redeem(pin) {
         Ok(sess) => {
+            // Cookie-only session: never return the token in the body,
+            // where page JS (and any XSS) could read and exfiltrate it.
             let mut res = Json(json!({
-                "session": sess.token,
+                "ok": true,
                 "expires_in_s": SESSION_TTL.as_secs()
             }))
             .into_response();
@@ -1688,10 +1859,25 @@ async fn api_login(State(app): State<Arc<App>>, req: Request) -> Response {
     if token.is_empty() {
         return json_err(StatusCode::BAD_REQUEST, "missing token");
     }
+    {
+        let fails = app.login_fails.lock();
+        if let Some(until) = fails.1 {
+            if Instant::now() < until {
+                return json_err(StatusCode::TOO_MANY_REQUESTS, "rate limited");
+            }
+        }
+    }
     let expected = app.cfg.lock().token.clone();
     if !token_ok(token, &expected) {
+        let mut fails = app.login_fails.lock();
+        fails.0 += 1;
+        if fails.0 >= 5 {
+            fails.1 = Some(Instant::now() + Duration::from_secs(30));
+            fails.0 = 0;
+        }
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    *app.login_fails.lock() = (0, None);
     let mut res = Json(json!({ "ok": true })).into_response();
     res.headers_mut()
         .append(header::SET_COOKIE, token_auth_cookie(token));
@@ -2032,7 +2218,9 @@ async fn api_files_delete(State(app): State<Arc<App>>, req: Request) -> Response
         .into_response(),
         Err(e) if e == "file not found" => json_err(StatusCode::NOT_FOUND, "file not found"),
         Err(e) if e == "folder too large" => json_err(StatusCode::CONFLICT, "folder too large"),
-        Err(e) if e == "invalid file name" => json_err(StatusCode::BAD_REQUEST, "invalid file name"),
+        Err(e) if e == "invalid file name" => {
+            json_err(StatusCode::BAD_REQUEST, "invalid file name")
+        }
         Err(e) => json_err(StatusCode::BAD_REQUEST, &e),
     }
 }
@@ -2066,7 +2254,11 @@ async fn api_files_download(State(app): State<Arc<App>>, req: Request) -> Respon
                     match file.read(&mut buf).await {
                         Ok(0) => break,
                         Ok(n) => {
-                            if tx.send(Ok(Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
+                            if tx
+                                .send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                                .await
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -2140,7 +2332,11 @@ async fn api_recordings_download(State(app): State<Arc<App>>, req: Request) -> R
                     match file.read(&mut buf).await {
                         Ok(0) => break,
                         Ok(n) => {
-                            if tx.send(Ok(Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
+                            if tx
+                                .send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                                .await
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -2153,10 +2349,8 @@ async fn api_recordings_download(State(app): State<Arc<App>>, req: Request) -> R
             });
             let disp = format!("attachment; filename=\"{}\"", name.replace('"', ""));
             let mut res = Response::new(Body::from_stream(ReceiverStream::new(rx)));
-            res.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("video/mp4"),
-            );
+            res.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
             if let Ok(v) = HeaderValue::from_str(&disp) {
                 res.headers_mut().insert(header::CONTENT_DISPOSITION, v);
             }
@@ -2190,28 +2384,28 @@ async fn stream_mp4(State(app): State<Arc<App>>, req: Request) -> Response {
             "encoder mode is mjpeg; use /stream.mjpeg",
         );
     }
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    // Small channel: backpressure reaches the hub queue, which resyncs
+    // this viewer at the next keyframe instead of buffering stale video.
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
     let hub = app.hub.clone();
-    let capture = app.capture.clone();
     tokio::spawn(async move {
-        if let Some(init) = hub.init_segment() {
-            let _ = tx.send(Ok(init)).await;
-        }
-        let sub = hub.subscribe(32);
-        let gen = hub.generation();
+        let sub = hub.subscribe_snapshot(16, KIND_MEDIA);
+        let mut last_media = std::time::Instant::now();
         loop {
             tokio::select! {
                 m = sub.recv() => {
                     let Some(m) = m else { break; };
-                    if hub.generation() != gen { break; }
-                    if (m.kind == TYPE_INIT || m.kind == TYPE_FRAG)
-                        && tx.send(Ok(m.data)).await.is_err()
-                    {
-                        break;
+                    if m.kind == TYPE_INIT || m.kind == TYPE_FRAG {
+                        last_media = std::time::Instant::now();
+                        if tx.send(Ok(m.data)).await.is_err() {
+                            break;
+                        }
                     }
                 }
                 _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
-                    if !capture.status().running || hub.generation() != gen {
+                    // Survive encoder restarts (new init flows through);
+                    // only give up when the origin is truly silent.
+                    if last_media.elapsed() > std::time::Duration::from_secs(15) {
                         break;
                     }
                 }
@@ -2242,16 +2436,11 @@ async fn stream_mjpeg(State(app): State<Arc<App>>, req: Request) -> Response {
             "encoder mode is not mjpeg; use /stream.mp4",
         );
     }
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(2);
     let hub = app.hub.clone();
     let capture = app.capture.clone();
     tokio::spawn(async move {
-        if let Some(lat) = hub.latest() {
-            if lat.kind == TYPE_JPEG {
-                let _ = tx.send(Ok(mjpeg_part(&lat.data))).await;
-            }
-        }
-        let sub = hub.subscribe(2);
+        let sub = hub.subscribe_snapshot(2, KIND_MEDIA);
         loop {
             tokio::select! {
                 m = sub.recv() => {
@@ -2336,18 +2525,21 @@ async fn ws_session<S>(mut stream: S, app: Arc<App>, session: String) -> anyhow:
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let _end = SessionEnd {
         app: app.clone(),
         session: session.clone(),
     };
     let mut read_buf = Vec::new();
     let mut tmp = [0u8; 8192];
-    async fn send_bin<S: tokio::io::AsyncWrite + Unpin>(
+    // Vectored write: header plus the hub's packed Bytes, no fragment copy.
+    async fn send_packed<S: tokio::io::AsyncWrite + Unpin>(
         stream: &mut S,
-        payload: &[u8],
+        packed: &Bytes,
     ) -> std::io::Result<()> {
-        let frame = encode_frame(payload, OP_BIN, false);
-        stream.write_all(&frame).await?;
+        let head = frame_header(packed.len(), OP_BIN);
+        stream.write_all(&head).await?;
+        stream.write_all(packed).await?;
         stream.flush().await
     }
     async fn send_txt<S: tokio::io::AsyncWrite + Unpin>(
@@ -2359,17 +2551,9 @@ where
         stream.flush().await
     }
 
-    if let Some(init) = app.hub.init_segment() {
-        send_bin(&mut stream, &pack_media(TYPE_INIT, &init)).await?;
-    }
-    if let Some(lat) = app.hub.latest() {
-        if lat.kind == TYPE_JPEG {
-            send_bin(&mut stream, &pack_media(TYPE_JPEG, &lat.data)).await?;
-        } else if lat.kind == TYPE_FRAG && app.hub.init_segment().is_some() {
-            send_bin(&mut stream, &pack_media(TYPE_FRAG, &lat.data)).await?;
-        }
-    }
-    let sub = app.hub.subscribe(8);
+    // Atomic init plus GOP snapshot, then live: no lost fragment between
+    // snapshot and subscribe, no undecodable P-fragment for late joiners.
+    let sub = app.hub.subscribe_snapshot(16, KIND_MEDIA);
     let mut clip_rx = app.clip_tx.subscribe();
     let history = app.chat_log.lock().clone();
     if !history.is_empty() {
@@ -2377,45 +2561,72 @@ where
     }
     loop {
         tokio::select! {
+            biased;
             media = sub.recv() => {
                 let Some(m) = media else { break; };
-                if m.kind == TYPE_SNAP {
-                    continue;
+                // Write timeout: a dead viewer must not pin this task and
+                // its queue forever. On timeout the socket is dropped;
+                // the client reconnects at the live edge.
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    send_packed(&mut stream, &m.packed),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    _ => break,
                 }
-                send_bin(&mut stream, &pack_media(m.kind, &m.data)).await?;
             }
             clip = clip_rx.recv() => {
-                if let Ok(msg) = clip {
-                    send_txt(&mut stream, &msg).await?;
+                match clip {
+                    Ok(msg) => {
+                        if send_txt(&mut stream, &msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
                 }
             }
             n = stream.read(&mut tmp) => {
                 let n = n?;
                 if n == 0 { break; }
                 read_buf.extend_from_slice(&tmp[..n]);
+                if read_buf.len() > 2 * 1024 * 1024 {
+                    break; // incomplete-frame memory DoS
+                }
                 loop {
-                    let (op, data, consumed) = decode_frame(&read_buf);
-                    let Some(op) = op else { break; };
-                    read_buf.drain(..consumed);
-                    match op {
-                        OP_PING => {
-                            let frame = encode_frame(&data, OP_PONG, false);
-                            stream.write_all(&frame).await?;
-                        }
-                        OP_CLOSE => return Ok(()),
-                        OP_TEXT | OP_BIN => {
-                            if let Ok(s) = std::str::from_utf8(&data) {
-                                if let Ok(mut v) = serde_json::from_str::<Value>(s) {
-                                    if v.get("session").is_none() {
-                                        v.as_object_mut().map(|o| {
-                                            o.insert("session".into(), json!(session));
-                                        });
-                                    }
-                                    app.handle_inbound_json(&v.to_string());
+                    match decode_client_frame(&read_buf) {
+                        Err(FrameError::Incomplete) => break,
+                        Err(_) => return Ok(()),
+                        Ok((op, data, consumed)) => {
+                            read_buf.drain(..consumed);
+                            match op {
+                                OP_PING => {
+                                    let frame = encode_frame(&data, OP_PONG, false);
+                                    stream.write_all(&frame).await?;
+                                    stream.flush().await?;
                                 }
+                                OP_CLOSE => return Ok(()),
+                                OP_TEXT | OP_BIN => {
+                                    if let Ok(s) = std::str::from_utf8(&data) {
+                                        if let Ok(mut v) = serde_json::from_str::<Value>(s) {
+                                            // Overwrite unconditionally: a
+                                            // client-supplied session field
+                                            // must never spoof another viewer.
+                                            if let Some(obj) = v.as_object_mut() {
+                                                obj.insert(
+                                                    "session".into(),
+                                                    json!(session),
+                                                );
+                                            }
+                                            app.handle_inbound_json(&v.to_string());
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
-                        _ => {}
                     }
                 }
             }
@@ -2828,10 +3039,8 @@ mod tests {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next()).await;
         let payload = encode_b64(b"inbox-bytes");
         ws.send(Message::Text(
-            format!(
-                r#"{{"type":"file","action":"put","name":"note.txt","data":"{payload}"}}"#
-            )
-            .into(),
+            format!(r#"{{"type":"file","action":"put","name":"note.txt","data":"{payload}"}}"#)
+                .into(),
         ))
         .await
         .unwrap();
@@ -3074,6 +3283,11 @@ mod tests {
             "kill switch off must not leak the pasteboard"
         );
         app.cfg.lock().control.enabled = true;
+        assert!(
+            !app.poll_clipboard(),
+            "control on but no remote session must not leak the pasteboard"
+        );
+        assert!(app.take_controller("viewer-session"));
         assert!(app.poll_clipboard(), "first host copy must fan out");
         let msg = tokio::time::timeout(Duration::from_secs(1), rx.recv())
             .await
@@ -3081,7 +3295,10 @@ mod tests {
             .expect("clip channel");
         assert!(msg.contains("host-copied"), "{msg}");
         assert!(msg.contains("clipboard"), "{msg}");
-        assert!(!app.poll_clipboard(), "unchanged pasteboard must not resend");
+        assert!(
+            !app.poll_clipboard(),
+            "unchanged pasteboard must not resend"
+        );
         fake.clipboard_set("second-copy");
         assert!(app.poll_clipboard());
         let msg2 = tokio::time::timeout(Duration::from_secs(1), rx.recv())
@@ -3120,6 +3337,7 @@ mod tests {
         );
         let mut rx = app.clip_tx.subscribe();
         fake.clipboard_set_png(TINY_PNG);
+        assert!(app.take_controller("viewer-session"));
         assert!(app.poll_clipboard());
         let msg = tokio::time::timeout(Duration::from_secs(1), rx.recv())
             .await
@@ -3162,6 +3380,7 @@ mod tests {
         let mut png = TINY_PNG.to_vec();
         png.resize(MAX_CHUNK + 16, 0);
         fake.clipboard_set_png(&png);
+        assert!(app.take_controller("viewer-session"));
         assert!(app.poll_clipboard());
         let mut msgs = Vec::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -3242,8 +3461,12 @@ mod tests {
             Arc::new(DoneModel),
         );
         let mut rx = app.clip_tx.subscribe();
+        assert!(app.take_controller("viewer-session"));
         assert!(app.poll_clipboard(), "first Finder copy must land in inbox");
-        assert_eq!(app.files.get_bytes("from-finder.txt").unwrap(), b"finder-bytes");
+        assert_eq!(
+            app.files.get_bytes("from-finder.txt").unwrap(),
+            b"finder-bytes"
+        );
         let mut saw_ok = false;
         let mut saw_list = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -3265,7 +3488,10 @@ mod tests {
         }
         assert!(saw_ok, "origin must fan a Finder-file offer to the watcher");
         assert!(saw_list, "origin must refresh the inbox list");
-        assert!(!app.poll_clipboard(), "unchanged Finder selection must not resend");
+        assert!(
+            !app.poll_clipboard(),
+            "unchanged Finder selection must not resend"
+        );
     }
 
     #[tokio::test]
@@ -3289,11 +3515,10 @@ mod tests {
         );
         app.files.put_bytes("pasted.txt", b"hello").unwrap();
         app.offer_incoming_file("pasted.txt");
-        assert!(
-            fake.clipboard_get_files()
-                .iter()
-                .any(|p| p.ends_with("pasted.txt"))
-        );
+        assert!(fake
+            .clipboard_get_files()
+            .iter()
+            .any(|p| p.ends_with("pasted.txt")));
         assert!(
             !app.poll_clipboard(),
             "offering a Finder paste must not echo the same file back to the watcher"
@@ -3334,7 +3559,9 @@ mod tests {
         assert_eq!(app.status_json()["control"]["controller"], false);
         assert!(!fake.block_local.load(std::sync::atomic::Ordering::SeqCst));
         assert!(
-            fake.recorded().iter().all(|e| !matches!(e, Injected::Key { key, .. } if key == "q")),
+            fake.recorded()
+                .iter()
+                .all(|e| !matches!(e, Injected::Key { key, .. } if key == "q")),
             "⌘⇧Esc reclaim must not lock the Mac"
         );
     }
@@ -3377,7 +3604,11 @@ mod tests {
             "End with lock-on-end must inject Control+Command+Q, got {rec:?}"
         );
         app.end_remote_session();
-        let n = fake.recorded().iter().filter(|e| matches!(e, Injected::Key { key, .. } if key == "q")).count();
+        let n = fake
+            .recorded()
+            .iter()
+            .filter(|e| matches!(e, Injected::Key { key, .. } if key == "q"))
+            .count();
         assert_eq!(n, 1, "a second End with no controller must not lock again");
     }
 
@@ -3471,7 +3702,9 @@ mod tests {
             "keep_awake + remote control must hold while idle"
         );
         assert_eq!(app.status_json()["control"]["keep_awake"], true);
-        app.fake_power.wake.store(true, std::sync::atomic::Ordering::SeqCst);
+        app.fake_power
+            .wake
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(app.power.take_wake());
         assert!(!app.power.take_wake());
     }
@@ -3580,7 +3813,10 @@ mod tests {
         })
         .to_string();
         app.handle_inbound_json(&msg);
-        assert!(app.fake_voice.recorded().is_empty(), "voice off must not play");
+        assert!(
+            app.fake_voice.recorded().is_empty(),
+            "voice off must not play"
+        );
         app.cfg.lock().control.voice = true;
         app.handle_inbound_json(&msg);
         let rec = app.fake_voice.recorded();
@@ -3619,13 +3855,7 @@ mod tests {
         let cfg = crate::config::Config::default();
         crate::config::save(&cfg, &path).unwrap();
         let fake = FakeInjector::new();
-        let app = App::new_for_test(
-            cfg,
-            path,
-            FakeClock::new(),
-            fake,
-            Arc::new(DoneModel),
-        );
+        let app = App::new_for_test(cfg, path, FakeClock::new(), fake, Arc::new(DoneModel));
         let mut rx = app.clip_tx.subscribe();
         app.handle_inbound_json(r#"{"type":"chat","text":"  hello host  "}"#);
         let msg = tokio::time::timeout(Duration::from_secs(1), rx.recv())
@@ -3643,7 +3873,11 @@ mod tests {
         assert!(msg2.contains("hi"), "{msg2}");
         app.handle_inbound_json(r#"{"type":"chat","text":"   "}"#);
         app.handle_inbound_json(r#"{"type":"chat"}"#);
-        assert_eq!(app.chat_log.lock().len(), 2, "empty chat must not land in history");
+        assert_eq!(
+            app.chat_log.lock().len(),
+            2,
+            "empty chat must not land in history"
+        );
     }
 
     #[tokio::test]
@@ -3701,10 +3935,7 @@ mod tests {
         impl ActionModel for SwitchThenDone {
             fn plan(&self, _task: &str, step: u32, _jpeg: &[u8]) -> Vec<Action> {
                 match step {
-                    0 => vec![
-                        Action::Display { id: "9:".into() },
-                        Action::Done,
-                    ],
+                    0 => vec![Action::Display { id: "9:".into() }, Action::Done],
                     _ => vec![Action::Done],
                 }
             }
@@ -3725,11 +3956,16 @@ mod tests {
         );
         let applied = app.run_computer_use("look at the other monitor").await;
         assert!(
-            applied.iter().any(|a| matches!(a, Action::Display { id } if id == "9:")),
+            applied
+                .iter()
+                .any(|a| matches!(a, Action::Display { id } if id == "9:")),
             "{applied:?}"
         );
         assert_eq!(app.cfg.lock().capture.input, "9:");
-        assert!(fake.recorded().iter().any(|e| matches!(e, crate::input::Injected::Display { id } if id == "9:")));
+        assert!(fake
+            .recorded()
+            .iter()
+            .any(|e| matches!(e, crate::input::Injected::Display { id } if id == "9:")));
     }
 
     #[tokio::test]
@@ -3789,14 +4025,7 @@ mod tests {
         use crate::input::{Action, FakeInjector};
         use crate::otp::FakeClock;
 
-        fn fm(
-            op: &str,
-            name: &str,
-            path: &str,
-            to: &str,
-            to_root: &str,
-            to_path: &str,
-        ) -> Action {
+        fn fm(op: &str, name: &str, path: &str, to: &str, to_root: &str, to_path: &str) -> Action {
             Action::FileManage {
                 op: op.into(),
                 name: name.into(),
@@ -3827,7 +4056,8 @@ mod tests {
                     }
                     2 => {
                         assert!(
-                            task.contains("Work") && (task.contains("mkdir") || task.contains("files")),
+                            task.contains("Work")
+                                && (task.contains("mkdir") || task.contains("files")),
                             "mkdir result must feed the next step: {task}"
                         );
                         vec![fm("rename", "note.txt", "", "memo.txt", "", "")]
@@ -3859,10 +4089,7 @@ mod tests {
                             task.contains("error") || task.contains("not found"),
                             "delete miss must feed an error: {task}"
                         );
-                        vec![
-                            fm("delete", "memo.txt", "Work", "", "", ""),
-                            Action::Done,
-                        ]
+                        vec![fm("delete", "memo.txt", "Work", "", "", ""), Action::Done]
                     }
                     _ => vec![Action::Done],
                 }
@@ -3883,7 +4110,9 @@ mod tests {
             Arc::new(FilesPanelDrive),
         );
         app.files.put_bytes("note.txt", b"hello-ai").unwrap();
-        let applied = app.run_computer_use("organize the note like the Files panel").await;
+        let applied = app
+            .run_computer_use("organize the note like the Files panel")
+            .await;
         let ops: Vec<&str> = applied
             .iter()
             .filter_map(|a| match a {
@@ -3900,17 +4129,29 @@ mod tests {
             std::fs::read(app.files.join_under("inbox", "Other", "memo.txt").unwrap()).unwrap(),
             b"hello-ai"
         );
-        assert!(!app.files.join_under("inbox", "", "note.txt").unwrap().exists());
-        assert!(!app.files.join_under("inbox", "", "memo.txt").unwrap().exists());
-        assert!(!app.files.join_under("inbox", "Work", "memo.txt").unwrap().exists());
+        assert!(!app
+            .files
+            .join_under("inbox", "", "note.txt")
+            .unwrap()
+            .exists());
+        assert!(!app
+            .files
+            .join_under("inbox", "", "memo.txt")
+            .unwrap()
+            .exists());
+        assert!(!app
+            .files
+            .join_under("inbox", "Work", "memo.txt")
+            .unwrap()
+            .exists());
         assert!(app.files.join_under("inbox", "", "Work").unwrap().is_dir());
         assert!(app.files.join_under("inbox", "", "Other").unwrap().is_dir());
         let recorded = fake.recorded();
         for op in ["list", "mkdir", "rename", "copy", "move", "delete"] {
             assert!(
-                recorded
-                    .iter()
-                    .any(|e| matches!(e, crate::input::Injected::FileManage { op: o, .. } if o == op)),
+                recorded.iter().any(
+                    |e| matches!(e, crate::input::Injected::FileManage { op: o, .. } if o == op)
+                ),
                 "missing {op} in {recorded:?}"
             );
         }

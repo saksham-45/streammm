@@ -5,7 +5,11 @@ use streamaid::config;
 use streamaid::server::App;
 
 #[derive(Parser, Debug)]
-#[command(name = "streamaid", version, about = "Twitch-class 1080p30 screen origin")]
+#[command(
+    name = "streamaid",
+    version,
+    about = "Twitch-class 1080p30 screen origin"
+)]
 struct Args {
     /// Config file path (created with defaults if missing)
     #[arg(short, long, default_value = "./config.json")]
@@ -25,6 +29,13 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let cfg = config::load(&args.config)?;
     let bind: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse()?;
+    if !bind.ip().is_loopback() && cfg.token.is_empty() {
+        anyhow::bail!(
+            "refusing to bind {bind} with an empty host token: set token in config.json, or bind 127.0.0.1 and reach viewers through the Cloudflare Worker"
+        );
+    }
+    streamaid::config::validate_publish_url(&cfg.cloudflare.publish_url)
+        .map_err(anyhow::Error::msg)?;
     tracing::info!(
         "streamaid {} encoder={} bitrate={}k gop={} max={}x{} publish={}",
         env!("CARGO_PKG_VERSION"),

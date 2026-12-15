@@ -362,3 +362,210 @@ mod tests {
         }
     }
 }
+
+/// Walk top-level / nested ISO-BMFF boxes in `buf[start..end]`.
+/// Calls `f(typ, box_start, box_end)`; returns false on malformed input.
+fn walk_boxes(
+    buf: &[u8],
+    start: usize,
+    end: usize,
+    f: &mut dyn FnMut(&[u8; 4], usize, usize),
+) -> bool {
+    let mut pos = start;
+    while pos + 8 <= end && pos + 8 <= buf.len() {
+        let size = u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+        if size < 8 || pos + size > end {
+            return false;
+        }
+        let mut typ = [0u8; 4];
+        typ.copy_from_slice(&buf[pos + 4..pos + 8]);
+        f(&typ, pos, pos + size);
+        pos += size;
+    }
+    pos == end
+}
+
+fn be32(buf: &[u8], at: usize) -> Option<u32> {
+    buf.get(at..at + 4)
+        .map(|b| u32::from_be_bytes(b.try_into().unwrap()))
+}
+
+/// Track IDs whose `hdlr` handler is `vide`, parsed from an init segment
+/// (ftyp+moov). Empty when unparsable (synthetic test inits).
+pub fn video_track_ids(init: &[u8]) -> Vec<u32> {
+    let mut ids = Vec::new();
+    walk_boxes(init, 0, init.len(), &mut |typ, s, e| {
+        if typ != b"moov" {
+            return;
+        }
+        walk_boxes(init, s + 8, e, &mut |typ, s, e| {
+            if typ != b"trak" {
+                return;
+            }
+            let mut track_id = None;
+            let mut is_video = false;
+            walk_boxes(init, s + 8, e, &mut |typ, s, e| {
+                if typ == b"tkhd" && e - s >= 8 + 4 + 4 + 4 {
+                    // version/flags, then creation+modification (v0: 4+4, v1: 8+8), then track_ID
+                    let version = init[s + 8];
+                    let at = if version == 1 {
+                        s + 8 + 4 + 16
+                    } else {
+                        s + 8 + 4 + 8
+                    };
+                    track_id = be32(init, at);
+                }
+                if typ == b"mdia" {
+                    walk_boxes(init, s + 8, e, &mut |typ, s, e| {
+                        // hdlr: version/flags(4) + pre_defined(4) + handler_type(4)
+                        if typ == b"hdlr" && e - s >= 20 && &init[s + 16..s + 20] == b"vide" {
+                            is_video = true;
+                        }
+                    });
+                }
+            });
+            if is_video {
+                if let Some(id) = track_id {
+                    ids.push(id);
+                }
+            }
+        });
+    });
+    ids
+}
+
+/// True when the fragment's first video sample is a sync sample (IDR).
+/// Reads tfhd default_sample_flags / trun first_sample_flags:
+/// sample_depends_on==2 and sample_is_non_sync_sample==0 means keyframe.
+/// Audio trafs are ignored via `video_tracks`; when that list is empty any
+/// traf counts (single-track streams and synthetic fragments).
+pub fn is_keyframe_fragment(frag: &[u8], video_tracks: &[u32]) -> bool {
+    let mut key = false;
+    walk_boxes(frag, 0, frag.len(), &mut |typ, s, e| {
+        if typ != b"moof" {
+            return;
+        }
+        walk_boxes(frag, s + 8, e, &mut |typ, s, e| {
+            if typ != b"traf" {
+                return;
+            }
+            let mut track_id = None;
+            let mut default_flags = None;
+            let mut first_flags = None;
+            walk_boxes(frag, s + 8, e, &mut |typ, s, e| {
+                if typ == b"tfhd" && e - s >= 16 {
+                    let flags = be32(frag, s + 8).unwrap_or(0) & 0x00ff_ffff;
+                    track_id = be32(frag, s + 12);
+                    let mut at = s + 16;
+                    if flags & 0x000001 != 0 {
+                        at += 8;
+                    } // base-data-offset
+                    if flags & 0x000002 != 0 {
+                        at += 4;
+                    } // sample-description-index
+                    if flags & 0x000008 != 0 {
+                        at += 4;
+                    } // default-sample-duration
+                    if flags & 0x000010 != 0 {
+                        at += 4;
+                    } // default-sample-size
+                    if flags & 0x000020 != 0 {
+                        default_flags = be32(frag, at);
+                    }
+                }
+                if typ == b"trun" && e - s >= 16 {
+                    let flags = be32(frag, s + 8).unwrap_or(0) & 0x00ff_ffff;
+                    let mut at = s + 16; // version/flags + sample_count
+                    if flags & 0x000001 != 0 {
+                        at += 4;
+                    } // data-offset
+                    if flags & 0x000004 != 0 {
+                        first_flags = be32(frag, at);
+                    }
+                }
+            });
+            let is_video =
+                video_tracks.is_empty() || track_id.is_some_and(|id| video_tracks.contains(&id));
+            if !is_video {
+                return;
+            }
+            if let Some(sf) = first_flags.or(default_flags) {
+                let depends_on = (sf >> 24) & 0x3;
+                let non_sync = (sf >> 16) & 0x1;
+                if depends_on == 2 && non_sync == 0 {
+                    key = true;
+                }
+            }
+        });
+    });
+    key
+}
+
+#[cfg(test)]
+mod keyframe_tests {
+    use super::*;
+
+    fn tfhd(track: u32, default_flags: u32) -> Vec<u8> {
+        // flags: default-base-is-moof(0x020000) | default-sample-flags-present(0x20)
+        let mut p = vec![0u8, 0x02, 0x00, 0x20];
+        p.extend_from_slice(&track.to_be_bytes());
+        p.extend_from_slice(&default_flags.to_be_bytes());
+        mp4_box(b"tfhd", &p)
+    }
+    fn trun(first_flags: Option<u32>) -> Vec<u8> {
+        let flags: u32 = if first_flags.is_some() { 0x205 } else { 0x201 };
+        let mut p = flags.to_be_bytes().to_vec();
+        p.extend_from_slice(&3u32.to_be_bytes()); // sample_count
+        p.extend_from_slice(&124u32.to_be_bytes()); // data-offset
+        if let Some(f) = first_flags {
+            p.extend_from_slice(&f.to_be_bytes());
+        }
+        mp4_box(b"trun", &p)
+    }
+    fn frag(trafs: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut payload = mp4_box(b"mfhd", &[0; 8]);
+        for t in trafs {
+            payload.extend_from_slice(&mp4_box(b"traf", &t));
+        }
+        let mut v = mp4_box(b"moof", &payload);
+        v.extend_from_slice(&mp4_box(b"mdat", b"xxxx"));
+        v
+    }
+    fn traf(track: u32, default_flags: u32, first: Option<u32>) -> Vec<u8> {
+        let mut t = tfhd(track, default_flags);
+        t.extend_from_slice(&trun(first));
+        t
+    }
+
+    #[test]
+    fn keyframe_from_trun_first_sample_flags() {
+        // ffmpeg keyframe fragment: trun first_sample_flags 0x02000000
+        let f = frag(vec![traf(1, 0x0101_0000, Some(0x0200_0000))]);
+        assert!(is_keyframe_fragment(&f, &[1]));
+        // non-key: no first flags, tfhd default 0x01010000 (non-sync)
+        let f = frag(vec![traf(1, 0x0101_0000, None)]);
+        assert!(!is_keyframe_fragment(&f, &[1]));
+    }
+
+    #[test]
+    fn audio_sync_sample_does_not_fake_a_keyframe() {
+        // audio track 2 sync + video track 1 non-sync = not a keyframe
+        let f = frag(vec![
+            traf(1, 0x0101_0000, None),
+            traf(2, 0x0200_0000, Some(0x0200_0000)),
+        ]);
+        assert!(!is_keyframe_fragment(&f, &[1]));
+        let f = frag(vec![
+            traf(1, 0x0101_0000, Some(0x0200_0000)),
+            traf(2, 0x0200_0000, Some(0x0200_0000)),
+        ]);
+        assert!(is_keyframe_fragment(&f, &[1]));
+    }
+
+    #[test]
+    fn garbage_is_not_a_keyframe() {
+        assert!(!is_keyframe_fragment(b"moof-frag", &[1]));
+        assert!(!is_keyframe_fragment(b"", &[]));
+        assert!(video_track_ids(b"ftyp-init").is_empty());
+    }
+}

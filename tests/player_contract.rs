@@ -1,4 +1,4 @@
-//! Player script contract: WebSocket-first, typed frames, ~0.5 s live edge.
+//! Player script contract: WebSocket-first, typed frames, sub-second live edge.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -17,33 +17,29 @@ fn prefers_websocket_typed_frames_not_2s5_seek() {
     assert!(js.contains("TYPE_FRAG"));
     assert!(js.contains("LIVE_EDGE_S"), "must define live-edge constant");
     assert!(
-        js.contains("0.45") || js.contains("LIVE_EDGE_S = 0.45"),
-        "live edge must be ~0.5s"
+        js.contains("LIVE_EDGE_S = 0.7"),
+        "live edge must be 0.7s: above one 100ms fragment of jitter headroom, well under a second"
     );
     assert!(
         !js.contains("- 2.5") && !js.contains("- 2.5)"),
         "old 2.5s maybeLiveSeek offset must be gone"
     );
     assert!(js.contains("playbackRate"), "catch-up via playbackRate");
-    assert!(js.contains("PENDING_CAP"));
     assert!(
-        js.contains("Max-Age=86400") || js.contains("max-age=86400"),
-        "host UI session cookie must last a day, not die when the tab closes"
+        js.contains("PENDING_MAX_BYTES"),
+        "pending queue must be budgeted in bytes, not fragment count"
     );
-    let cap = js
-        .split("PENDING_CAP = ")
-        .nth(1)
-        .and_then(|s| {
-            s.chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect::<String>()
-                .parse::<u32>()
-                .ok()
-        })
-        .unwrap_or(0);
     assert!(
-        cap >= 16,
-        "player must buffer more than two fragments or Cloudflare jitter drops the GOP, PENDING_CAP={cap}"
+        js.contains("Max-Age=14400"),
+        "host UI session cookie must match the four-hour session TTL"
+    );
+    assert!(
+        js.contains("type: \"ack\""),
+        "player must ack fragments so the relay can drop lagging viewers to a keyframe"
+    );
+    assert!(
+        js.contains("watchdogTimer") && js.contains("visibilitychange"),
+        "player needs a stall watchdog independent of incoming messages and hidden-tab handling"
     );
     assert!(
         js.contains("kind === TYPE_INIT") || js.contains("item.kind === TYPE_INIT"),
@@ -150,7 +146,9 @@ fn prefers_websocket_typed_frames_not_2s5_seek() {
         "enabling remote control must reveal a session chat panel"
     );
     assert!(
-        html.contains("id=\"cfg-block-local\"") && html.contains("id=\"block-hint\"") && html.contains("id=\"block-local-fields\""),
+        html.contains("id=\"cfg-block-local\"")
+            && html.contains("id=\"block-hint\"")
+            && html.contains("id=\"block-local-fields\""),
         "block-local must be a Settings control revealed when remote control is on"
     );
     assert!(
@@ -225,8 +223,11 @@ fn prefers_websocket_typed_frames_not_2s5_seek() {
         "LLM and AI controls must exist so enabling a setting can reveal them"
     );
     assert!(
-        html.contains("id=\"cfg-audio\"") && html.contains("id=\"audio-hint\"") && html.contains("id=\"unmute\"")
-            && html.contains("id=\"audio-fields\"") && html.contains("id=\"cfg-audio-device\""),
+        html.contains("id=\"cfg-audio\"")
+            && html.contains("id=\"audio-hint\"")
+            && html.contains("id=\"unmute\"")
+            && html.contains("id=\"audio-fields\"")
+            && html.contains("id=\"cfg-audio-device\""),
         "audio must be a Settings checkbox that reveals a device picker and Unmute"
     );
     assert!(
@@ -320,9 +321,7 @@ fn prefers_websocket_typed_frames_not_2s5_seek() {
         "enabling remote control must reveal Copy/Cut and Paste here between folders"
     );
     assert!(
-        js.contains("textContent = \"Get\"")
-            && js.contains(".zip")
-            && js.contains("f.dir"),
+        js.contains("textContent = \"Get\"") && js.contains(".zip") && js.contains("f.dir"),
         "enabling remote control must reveal Get on folders as a zip download"
     );
     assert!(
@@ -530,8 +529,7 @@ fn worker_player_has_pin_unlock_and_ai_box() {
         "watch page must reveal Copy/Cut and Paste here between folders"
     );
     assert!(
-        s.contains("startInboxGet(f.name, 0, f.name + \".zip\")")
-            && s.contains("saveAs"),
+        s.contains("startInboxGet(f.name, 0, f.name + \".zip\")") && s.contains("saveAs"),
         "watch page must Get folders as a zip download"
     );
     assert!(
@@ -608,12 +606,12 @@ fn worker_player_has_pin_unlock_and_ai_box() {
     );
     assert!(!s.contains("Add ?token="));
     assert!(
-        s.contains("CAP = 24") || s.contains("pending.length >= 16"),
-        "worker player pending cap of 2 drops init/fragments under jitter"
+        s.contains("PENDING_MAX_BYTES") && s.contains("type: \"ack\""),
+        "worker player must byte-cap its queue and ack fragments for relay flow control"
     );
     assert!(
-        s.contains("Max-Age=86400") || s.contains("expires_in_s"),
-        "watch page must keep the redeemed session for a day"
+        s.contains("expires_in_s") && !s.contains("searchParams.set(\"session\""),
+        "watch page session is cookie-only, never in a URL"
     );
     assert!(
         s.contains("PIN or password")
