@@ -186,6 +186,7 @@ Same-origin player polls `/api/analysis` and also accepts a WebSocket JSON messa
 cargo test                 # unit + HTTP API + player contract + stress
 cargo test --test stress   # 30 fps hub budget, 16 WS clients, real 1080p30 ffmpeg encode
 cd cloudflare && npm test  # Durable Object: 401, fan-out, late join, publisher replace, snap isolation, 503 without DeepSeek key
+cd cloudflare && npm run check  # wrangler types + tsc --noEmit; fails if Env drifts from wrangler.jsonc
 ```
 
 ## Layout

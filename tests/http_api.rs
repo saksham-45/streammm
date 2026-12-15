@@ -103,8 +103,10 @@ async fn config_post_clamps_and_round_trips() {
 async fn token_rejects_unauthorized_and_accepts_bearer() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
-    let mut cfg = Config::default();
-    cfg.token = "s3cret".into();
+    let cfg = Config {
+        token: "s3cret".into(),
+        ..Default::default()
+    };
     streamaid::config::save(&cfg, &path).unwrap();
     let app = App::new(cfg, path);
     let router = app.router();
@@ -169,8 +171,10 @@ async fn token_rejects_unauthorized_and_accepts_bearer() {
 async fn public_ui_does_not_need_token() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
-    let mut cfg = Config::default();
-    cfg.token = "s3cret".into();
+    let cfg = Config {
+        token: "s3cret".into(),
+        ..Default::default()
+    };
     streamaid::config::save(&cfg, &path).unwrap();
     let app = App::new(cfg, path);
     let router = app.router();
@@ -287,8 +291,10 @@ async fn concurrent_status_does_not_error() {
 fn token_app() -> (tempfile::TempDir, std::sync::Arc<App>) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
-    let mut cfg = Config::default();
-    cfg.token = "s3cret".into();
+    let cfg = Config {
+        token: "s3cret".into(),
+        ..Default::default()
+    };
     streamaid::config::save(&cfg, &path).unwrap();
     let app = App::new(cfg, path);
     (dir, app)
@@ -473,8 +479,10 @@ async fn pin_rate_limit_and_expire() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
-    let mut cfg = Config::default();
-    cfg.token = "s3cret".into();
+    let cfg = Config {
+        token: "s3cret".into(),
+        ..Default::default()
+    };
     streamaid::config::save(&cfg, &path).unwrap();
     let clock = FakeClock::new();
     let app = App::new_for_test(
@@ -524,8 +532,10 @@ async fn pin_rate_limit_and_expire() {
 
     let dir2 = tempfile::tempdir().unwrap();
     let path2 = dir2.path().join("config.json");
-    let mut cfg2 = Config::default();
-    cfg2.token = "s3cret".into();
+    let cfg2 = Config {
+        token: "s3cret".into(),
+        ..Default::default()
+    };
     streamaid::config::save(&cfg2, &path2).unwrap();
     let clock2 = FakeClock::new();
     let app2 = App::new_for_test(
@@ -573,8 +583,10 @@ async fn computer_use_forbidden_when_disabled_and_stub_when_enabled() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
-    let mut cfg = Config::default();
-    cfg.token = "s3cret".into();
+    let cfg = Config {
+        token: "s3cret".into(),
+        ..Default::default()
+    };
     streamaid::config::save(&cfg, &path).unwrap();
     let fake = FakeInjector::new();
     let app = App::new_for_test(
@@ -670,8 +682,10 @@ async fn computer_use_grabs_snap_jpeg_not_fragment() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
-    let mut cfg = Config::default();
-    cfg.token = "s3cret".into();
+    let mut cfg = Config {
+        token: "s3cret".into(),
+        ..Default::default()
+    };
     cfg.control.ai_enabled = true;
     streamaid::config::save(&cfg, &path).unwrap();
     let rec = Arc::new(RecordJpeg {
@@ -718,8 +732,10 @@ async fn host_cancel_stops_running_ai_loop() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
-    let mut cfg = Config::default();
-    cfg.token = "s3cret".into();
+    let mut cfg = Config {
+        token: "s3cret".into(),
+        ..Default::default()
+    };
     cfg.control.ai_enabled = true;
     streamaid::config::save(&cfg, &path).unwrap();
     let fake = FakeInjector::new();
@@ -801,8 +817,10 @@ async fn computer_use_file_panel_ops_hit_real_handlers() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
-    let mut cfg = Config::default();
-    cfg.token = "s3cret".into();
+    let mut cfg = Config {
+        token: "s3cret".into(),
+        ..Default::default()
+    };
     cfg.control.ai_enabled = true;
     streamaid::config::save(&cfg, &path).unwrap();
     let app = App::new_for_test(
@@ -848,8 +866,10 @@ async fn production_app_wires_llm_model() {
 async fn percent_encoded_token_cookie_authorizes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
-    let mut cfg = Config::default();
-    cfg.token = "p@ss/w d+".into();
+    let cfg = Config {
+        token: "p@ss/w d+".into(),
+        ..Default::default()
+    };
     streamaid::config::save(&cfg, &path).unwrap();
     let app = App::new(cfg, path);
     let router = app.router();
@@ -1147,8 +1167,10 @@ async fn computer_use_rejects_unauthorized_malformed_missing_task_and_ai_off() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
-    let mut cfg = Config::default();
-    cfg.token = "s3cret".into();
+    let cfg = Config {
+        token: "s3cret".into(),
+        ..Default::default()
+    };
     streamaid::config::save(&cfg, &path).unwrap();
     let app = App::new_for_test(
         cfg,

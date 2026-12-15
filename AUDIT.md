@@ -141,10 +141,29 @@ Both are fixed below; the topology did not change.
 - Bulk file/clipboard transfer still shares the publisher socket.
   Caps and rate limits bound the damage; a separate bulk channel is
   the full fix.
-- Encoder filter chain still scales in software; VideoToolbox can
-  silently fall back (`-allow_sw 1`). Conditional filters and a hardware
-  pixel path are capture-machine optimizations, left for a measured
-  follow-up on the Mac.
+- Encoder filter chain still scales in software, and that is correct for
+  this pipeline as measured on the M1 Pro capture Mac (ffmpeg 8.1.2,
+  4K30 source, H.264 VideoToolbox, 6 s runs, best of 3):
+  `fps` quoting is the fastest path at about 60.4 fps, against 49.8 fps
+  with no scale/fps filter at all (4K passthrough) and 107.7 fps at
+  720p. Decode plus software scale alone runs at about 224 fps, so the
+  scaler is not the bottleneck; output area is. `scale_vt` cannot be
+  used: a hardware frame reaches `h264_videotoolbox` as
+  `videotoolbox_vld`, and the encoder rejects it with `-22` (verified),
+  while `hwupload` needs an explicit device. The raw scale in the filter
+  graph is therefore already the hardware scaler, and dropping the
+  filter makes things slower. No change made; keep the filter.
+- VideoToolbox fallback is no longer silent: a capture error now runs a
+  hardware-only probe (`-allow_sw 0`) and reports whether this Mac has a
+  hardware H.264 session or is encoding in software, so a VM or a
+  degraded GPU is visible in `capture.error` instead of inferred.
+  Verified on the M1 Pro: hardware session OK. ffmpeg itself logs nothing
+  about the choice, so a probe is the only honest signal.
+- Screen Recording refusal is explained, not guessed: ffmpeg often keeps
+  emitting frames (black) or dies with a bare `Operation not permitted`.
+  Capture errors now quote the last ffmpeg stderr line and name the
+  privacy pane, and a missing input is distinguished from a TCC refusal
+  (both real messages are pinned by tests).
 - Worker-signed session assertions were considered and rejected: the
   stream key lives in the Worker, so a compromised Worker could forge
   assertions anyway. Cloudflare is transport plus first auth gate;
@@ -152,19 +171,43 @@ Both are fixed below; the topology did not change.
 - Empty host token on loopback remains open local-dev mode, now behind
   the Host allowlist. Set a token if anything else on the machine is
   untrusted.
-- Pre-existing: 6 `tsc` narrowing errors in `room.ts` (vitest does not
-  typecheck), clippy style warnings, and the WOL UDP test needs a
-  network that permits broadcast (fails in this sandbox with
-  PermissionDenied, unrelated to these changes).
+- `tsc` is now a real gate: `npm run check` in `cloudflare/` generates
+  `worker-configuration.d.ts` and runs `tsc --noEmit`. The six
+  "narrowing errors" were real drift, not cosmetic: the bare
+  `DurableObjectNamespace` meant `DurableObjectNamespace<undefined>`.
+  `test/support/env.ts` is deliberately excluded from `tsc`, so a local
+  Env that drifts from the generated one fails the typecheck.
+- clippy is clean (`--all-targets`, 0 warnings). Two lints are
+  suppressed with reasons: `duplicated_attributes` (linking several
+  frameworks repeats `#[link(kind = "framework")]`; clippy's fix would
+  unlink them) and `too_many_arguments` on `App::build`.
+  `new_without_default` had suggested deleting a live function. 56
+  rustfmt diffs are pre-existing across the repo and were left alone to
+  keep this diff reviewable.
+- The WOL test passes on the Mac (LAN broadcast permitted). It only
+  failed in a sandbox whose network blocks broadcast; it was never a
+  real defect, so no change was made.
 
 ## Verification
 
-- Rust lib: 157 passed, 1 failed (WOL UDP sandbox permission).
+- Rust lib: 161 passed, 0 failed (WOL included; the earlier single
+  failure was a sandbox without LAN broadcast).
 - Rust integration: http_api 23, player_contract 7, stress 7, all pass.
-- Cloudflare: 42 passed (room + llm), including new HMAC redeem,
+- clippy `--all-targets`: 0 warnings.
+- Cloudflare: 43 passed (room + llm), including HMAC redeem,
   stale-cache, keyframe-parser, query-token-rejection tests.
+  `tsc --noEmit` exits 0 from a clean checkout via `npm run check`, and
+  fails if the local `Env` drifts from the generated one.
 - Real ffmpeg (libx264 + AAC): 100 ms fragments, 0.5 s keyframes,
   keyframe-flag parsing matches the encoder output.
-- Not verified here: live Cloudflare deploy, macOS VideoToolbox path,
-  browser MSE playback end to end. Those need the capture Mac and a
-  real deploy.
+- Measured on the M1 Pro capture Mac (ffmpeg 8.1.2): encoder throughput
+  and `scale_vt` rejection as described above; hardware-only
+  VideoToolbox probe returns OK.
+
+## Previously out of scope, still not verified here
+
+- Live Cloudflare deploy and browser MSE playback end to end for this
+  round of changes. Both were verified in the earlier session (iPhone
+  Chrome unlock, live stream from the Mac), and none of these changes
+  touch the player or the Durable Object fan-out; re-run `./deploy.sh`
+  and load the watch page to confirm before relying on it.

@@ -304,7 +304,7 @@ pub fn apply_unattended_password(
         return Ok(());
     }
     let n = t.chars().count();
-    if n < 8 || n > 128 {
+    if !(8..=128).contains(&n) {
         return Err("unattended password must be 8–128 characters");
     }
     cfg.access.password_hash = crate::otp::sha256_hex(t);

@@ -95,7 +95,7 @@ fn zip_download_response(zip: FolderZip) -> Response {
             buf: Vec::with_capacity(64 * 1024),
         };
         if let Err(err) = zip.write_to(&mut w) {
-            let _ = tx.blocking_send(Err(std::io::Error::new(std::io::ErrorKind::Other, err)));
+            let _ = tx.blocking_send(Err(std::io::Error::other(err)));
             return;
         }
         let _ = w.flush();
@@ -306,6 +306,10 @@ impl App {
         )
     }
 
+    // Real and fake implementations for each subsystem; the shape is fixed
+    // by `new`/`new_for_test`, and a parameter struct would add indirection
+    // for a constructor called exactly twice.
+    #[allow(clippy::too_many_arguments)]
     fn build(
         cfg: Config,
         cfg_path: PathBuf,
@@ -835,21 +839,18 @@ impl App {
         }
         let mut any = false;
         for p in paths.iter().take(input::CLIP_FILES_MAX) {
-            match self.files.import_path(p) {
-                Ok(ent) => {
-                    any = true;
-                    let msg = json!({
-                        "type": "file",
-                        "action": "ok",
-                        "name": ent.name,
-                        "size": ent.size,
-                        "offer": true
-                    })
-                    .to_string();
-                    self.publisher.push_wire(msg.clone());
-                    let _ = self.clip_tx.send(msg);
-                }
-                Err(_) => {}
+            if let Ok(ent) = self.files.import_path(p) {
+                any = true;
+                let msg = json!({
+                    "type": "file",
+                    "action": "ok",
+                    "name": ent.name,
+                    "size": ent.size,
+                    "offer": true
+                })
+                .to_string();
+                self.publisher.push_wire(msg.clone());
+                let _ = self.clip_tx.send(msg);
             }
         }
         if any {
@@ -1065,9 +1066,9 @@ impl App {
     fn release_if_controller(&self, session: &str) {
         let cur = self.controller.lock().clone();
         let mine = match (cur.as_deref(), session) {
-            (Some("anon"), s) if s.is_empty() => true,
-            (Some(c), s) if c == s => true,
-            _ => false,
+            (Some("anon"), "") => true,
+            (Some(c), s) => c == s,
+            (None, _) => false,
         };
         if mine {
             self.end_remote_session();
@@ -1995,22 +1996,26 @@ fn file_loc_from_query(query: &str) -> (String, String, String) {
     (root, path, names.into_iter().next().unwrap_or_default())
 }
 
-fn files_ok(app: &App, headers: &HeaderMap, uri: &axum::http::Uri) -> Result<(), Response> {
+fn files_ok(
+    app: &App,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+) -> Result<(), Box<Response>> {
     if host_ok(app, headers, uri) {
         return Ok(());
     }
     if !viewer_ok(app, headers, uri) {
-        return Err(json_err(StatusCode::UNAUTHORIZED, "unauthorized"));
+        return Err(Box::new(json_err(StatusCode::UNAUTHORIZED, "unauthorized")));
     }
     if !app.cfg.lock().control.enabled {
-        return Err(json_err(StatusCode::FORBIDDEN, "remote control disabled"));
+        return Err(Box::new(json_err(StatusCode::FORBIDDEN, "remote control disabled")));
     }
     Ok(())
 }
 
 async fn api_files_list(State(app): State<Arc<App>>, req: Request) -> Response {
     if let Err(e) = files_ok(&app, req.headers(), req.uri()) {
-        return e;
+        return *e;
     }
     let query = req.uri().query().unwrap_or("");
     let (root, path, _) = file_loc_from_query(query);
@@ -2028,7 +2033,7 @@ async fn api_files_list(State(app): State<Arc<App>>, req: Request) -> Response {
 
 async fn api_files_put(State(app): State<Arc<App>>, req: Request) -> Response {
     if let Err(e) = files_ok(&app, req.headers(), req.uri()) {
-        return e;
+        return *e;
     }
     let body = axum::body::to_bytes(req.into_body(), crate::files::HTTP_PUT_MAX * 2)
         .await
@@ -2077,7 +2082,7 @@ async fn api_files_put(State(app): State<Arc<App>>, req: Request) -> Response {
 
 async fn api_files_mkdir(State(app): State<Arc<App>>, req: Request) -> Response {
     if let Err(e) = files_ok(&app, req.headers(), req.uri()) {
-        return e;
+        return *e;
     }
     let body = axum::body::to_bytes(req.into_body(), 4096)
         .await
@@ -2112,7 +2117,7 @@ async fn api_files_mkdir(State(app): State<Arc<App>>, req: Request) -> Response 
 
 async fn api_files_rename(State(app): State<Arc<App>>, req: Request) -> Response {
     if let Err(e) = files_ok(&app, req.headers(), req.uri()) {
-        return e;
+        return *e;
     }
     let body = axum::body::to_bytes(req.into_body(), 4096)
         .await
@@ -2150,7 +2155,7 @@ async fn api_files_rename(State(app): State<Arc<App>>, req: Request) -> Response
 
 async fn api_files_transfer(app: Arc<App>, req: Request, moving: bool) -> Response {
     if let Err(e) = files_ok(&app, req.headers(), req.uri()) {
-        return e;
+        return *e;
     }
     let body = axum::body::to_bytes(req.into_body(), 4096)
         .await
@@ -2200,7 +2205,7 @@ async fn api_files_move(State(app): State<Arc<App>>, req: Request) -> Response {
 
 async fn api_files_delete(State(app): State<Arc<App>>, req: Request) -> Response {
     if let Err(e) = files_ok(&app, req.headers(), req.uri()) {
-        return e;
+        return *e;
     }
     let query = req.uri().query().unwrap_or("");
     let (root, path, names) = file_names_from_query(query);
@@ -2227,7 +2232,7 @@ async fn api_files_delete(State(app): State<Arc<App>>, req: Request) -> Response
 
 async fn api_files_download(State(app): State<Arc<App>>, req: Request) -> Response {
     if let Err(e) = files_ok(&app, req.headers(), req.uri()) {
-        return e;
+        return *e;
     }
     let query = req.uri().query().unwrap_or("");
     let (root, path, names) = file_names_from_query(query);
@@ -2842,8 +2847,10 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        let mut cfg = crate::config::Config::default();
-        cfg.token = "s3cret".into();
+        let mut cfg = crate::config::Config {
+            token: "s3cret".into(),
+            ..Default::default()
+        };
         cfg.control.enabled = true;
         crate::config::save(&cfg, &path).unwrap();
         let fake = FakeInjector::new();
@@ -2911,8 +2918,10 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        let mut cfg = crate::config::Config::default();
-        cfg.token = "s3cret".into();
+        let mut cfg = crate::config::Config {
+            token: "s3cret".into(),
+            ..Default::default()
+        };
         cfg.control.enabled = true;
         crate::config::save(&cfg, &path).unwrap();
         let fake = FakeInjector::new();
@@ -2983,14 +2992,11 @@ mod tests {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         let mut got_clip = false;
         while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(std::time::Duration::from_millis(200), ws.next()).await {
-                Ok(Some(Ok(Message::Text(t)))) => {
-                    if t.contains("from-viewer") && t.contains("clipboard") {
-                        got_clip = true;
-                        break;
-                    }
+            if let Ok(Some(Ok(Message::Text(t)))) = tokio::time::timeout(std::time::Duration::from_millis(200), ws.next()).await {
+                if t.contains("from-viewer") && t.contains("clipboard") {
+                    got_clip = true;
+                    break;
                 }
-                _ => {}
             }
         }
         assert!(
@@ -3012,8 +3018,10 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        let mut cfg = crate::config::Config::default();
-        cfg.token = "s3cret".into();
+        let mut cfg = crate::config::Config {
+            token: "s3cret".into(),
+            ..Default::default()
+        };
         cfg.control.enabled = true;
         crate::config::save(&cfg, &path).unwrap();
         let fake = FakeInjector::new();
@@ -3047,14 +3055,11 @@ mod tests {
         let mut saw_ok = false;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(std::time::Duration::from_millis(200), ws.next()).await {
-                Ok(Some(Ok(Message::Text(t)))) => {
-                    if t.contains("note.txt") && t.contains("\"ok\"") {
-                        saw_ok = true;
-                        break;
-                    }
+            if let Ok(Some(Ok(Message::Text(t)))) = tokio::time::timeout(std::time::Duration::from_millis(200), ws.next()).await {
+                if t.contains("note.txt") && t.contains("\"ok\"") {
+                    saw_ok = true;
+                    break;
                 }
-                _ => {}
             }
         }
         assert!(saw_ok, "put must ack over the watch socket");
@@ -3076,16 +3081,13 @@ mod tests {
         let mut saw_blob = false;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         while tokio::time::Instant::now() < deadline && !(saw_list && saw_blob) {
-            match tokio::time::timeout(std::time::Duration::from_millis(200), ws.next()).await {
-                Ok(Some(Ok(Message::Text(t)))) => {
-                    if t.contains("note.txt") && t.contains("list") {
-                        saw_list = true;
-                    }
-                    if t.contains("blob") && t.contains(&payload) {
-                        saw_blob = true;
-                    }
+            if let Ok(Some(Ok(Message::Text(t)))) = tokio::time::timeout(std::time::Duration::from_millis(200), ws.next()).await {
+                if t.contains("note.txt") && t.contains("list") {
+                    saw_list = true;
                 }
-                _ => {}
+                if t.contains("blob") && t.contains(&payload) {
+                    saw_blob = true;
+                }
             }
         }
         assert!(saw_list, "list must include the uploaded file");
@@ -3105,8 +3107,10 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        let mut cfg = crate::config::Config::default();
-        cfg.token = "s3cret".into();
+        let mut cfg = crate::config::Config {
+            token: "s3cret".into(),
+            ..Default::default()
+        };
         cfg.control.enabled = true;
         crate::config::save(&cfg, &path).unwrap();
         let app = App::new_for_test(
@@ -3152,14 +3156,11 @@ mod tests {
         let mut saw_ok = false;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(std::time::Duration::from_millis(200), ws.next()).await {
-                Ok(Some(Ok(Message::Text(t)))) => {
-                    if t.contains("part.bin") && t.contains("\"ok\"") {
-                        saw_ok = true;
-                        break;
-                    }
+            if let Ok(Some(Ok(Message::Text(t)))) = tokio::time::timeout(std::time::Duration::from_millis(200), ws.next()).await {
+                if t.contains("part.bin") && t.contains("\"ok\"") {
+                    saw_ok = true;
+                    break;
                 }
-                _ => {}
             }
         }
         assert!(saw_ok, "chunked put must ack");
@@ -3178,8 +3179,10 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        let mut cfg = crate::config::Config::default();
-        cfg.token = "s3cret".into();
+        let cfg = crate::config::Config {
+            token: "s3cret".into(),
+            ..Default::default()
+        };
         crate::config::save(&cfg, &path).unwrap();
         let fake = FakeInjector::new();
         let app = App::new_for_test(
@@ -3221,8 +3224,10 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        let mut cfg = crate::config::Config::default();
-        cfg.token = "s3cret".into();
+        let mut cfg = crate::config::Config {
+            token: "s3cret".into(),
+            ..Default::default()
+        };
         cfg.control.enabled = true;
         crate::config::save(&cfg, &path).unwrap();
         let fake = FakeInjector::new();
@@ -3265,8 +3270,10 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        let mut cfg = crate::config::Config::default();
-        cfg.token = "s3cret".into();
+        let cfg = crate::config::Config {
+            token: "s3cret".into(),
+            ..Default::default()
+        };
         crate::config::save(&cfg, &path).unwrap();
         let fake = FakeInjector::new();
         let app = App::new_for_test(

@@ -6,17 +6,7 @@ pub const CHAT_MAX_CHARS: usize = 2000;
 pub const CHAT_HISTORY: usize = 40;
 
 pub fn clamp_chat(raw: &str) -> String {
-    let t = raw.trim();
-    let mut out = String::new();
-    let mut n = 0usize;
-    for ch in t.chars() {
-        if n >= CHAT_MAX_CHARS {
-            break;
-        }
-        out.push(ch);
-        n += 1;
-    }
-    out
+    raw.trim().chars().take(CHAT_MAX_CHARS).collect()
 }
 
 pub fn chat_from(raw: Option<&str>, session: &str) -> &'static str {

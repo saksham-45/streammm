@@ -1,5 +1,8 @@
 //! Remote input injection. Tests use FakeInjector; macOS uses CGEvent.
 
+// See `perm.rs`: repeated `#[link]` is how multiple frameworks are linked.
+#![allow(clippy::duplicated_attributes)]
+
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -393,10 +396,8 @@ pub fn parse_control_json(v: &serde_json::Value) -> Option<Action> {
                     .or_else(|| v.get("png"))
                     .and_then(|x| x.as_str())
                     .unwrap_or("");
-                match crate::files::decode_b64(b64).ok().and_then(accept_png) {
-                    Some(png) => Action::ClipboardPng { png },
-                    None => return None,
-                }
+                let png = crate::files::decode_b64(b64).ok().and_then(accept_png)?;
+                Action::ClipboardPng { png }
             } else {
                 Action::Clipboard {
                     text: v.get("text").and_then(|x| x.as_str()).unwrap_or("").into(),
@@ -431,13 +432,9 @@ pub fn parse_control_json(v: &serde_json::Value) -> Option<Action> {
             if op.is_empty() || op == "put" {
                 let data = if let Some(t) = v.get("text").and_then(|t| t.as_str()) {
                     t.as_bytes().to_vec()
-                } else if let Some(b64) = v.get("data").and_then(|d| d.as_str()) {
-                    match crate::files::decode_b64(b64) {
-                        Ok(b) => b,
-                        Err(_) => return None,
-                    }
                 } else {
-                    return None;
+                    let b64 = v.get("data").and_then(|d| d.as_str())?;
+                    crate::files::decode_b64(b64).ok()?
                 };
                 if name.is_empty() || data.is_empty() || data.len() > crate::files::HTTP_PUT_MAX {
                     return None;
@@ -999,7 +996,7 @@ mod macos {
     const CLICK_STATE_FIELD: u32 = 1;
     const KEYCODE_FIELD: u32 = 9;
     const USER_DATA_FIELD: u32 = 42;
-    const MAGIC_USER_DATA: i64 = 0x57A1_D01;
+    const MAGIC_USER_DATA: i64 = 0x057A_1D01;
     const FLAG_SHIFT: u64 = 1 << 17;
     const FLAG_CMD: u64 = 1 << 20;
     const ESC_KEY: u16 = 53;
@@ -1190,23 +1187,23 @@ mod macos {
     fn ds_fns() -> (Option<DsGet>, Option<DsSet>) {
         static INIT: std::sync::OnceLock<(Option<DsGet>, Option<DsSet>)> = std::sync::OnceLock::new();
         *INIT.get_or_init(|| unsafe {
-            let path = b"/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices\0";
-            let h = dlopen(path.as_ptr() as *const i8, RTLD_LAZY);
+            let path = c"/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices";
+            let h = dlopen(path.as_ptr(), RTLD_LAZY);
             if h.is_null() {
                 return (None, None);
             }
-            let g = dlsym(h, b"DisplayServicesGetBrightness\0".as_ptr() as *const i8);
-            let s = dlsym(h, b"DisplayServicesSetBrightness\0".as_ptr() as *const i8);
+            let g = dlsym(h, c"DisplayServicesGetBrightness".as_ptr());
+            let s = dlsym(h, c"DisplayServicesSetBrightness".as_ptr());
             (
                 if g.is_null() {
                     None
                 } else {
-                    Some(std::mem::transmute::<_, DsGet>(g))
+                    Some(std::mem::transmute::<*mut std::ffi::c_void, DsGet>(g))
                 },
                 if s.is_null() {
                     None
                 } else {
-                    Some(std::mem::transmute::<_, DsSet>(s))
+                    Some(std::mem::transmute::<*mut std::ffi::c_void, DsSet>(s))
                 },
             )
         })
@@ -1245,11 +1242,11 @@ mod macos {
     }
 
     fn brightness_cfstr() -> *mut std::ffi::c_void {
-        unsafe { CFStringCreateWithCString(std::ptr::null_mut(), b"brightness\0".as_ptr() as *const i8, UTF8) }
+        unsafe { CFStringCreateWithCString(std::ptr::null_mut(), c"brightness".as_ptr(), UTF8) }
     }
 
     fn io_brightness_list() -> Vec<(u32, f32)> {
-        let matching = unsafe { IOServiceMatching(b"IODisplayConnect\0".as_ptr() as *const i8) };
+        let matching = unsafe { IOServiceMatching(c"IODisplayConnect".as_ptr()) };
         if matching.is_null() {
             return Vec::new();
         }
@@ -1898,6 +1895,12 @@ else {
         }
     }
 
+    impl Default for MacInjector {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
     impl Injector for MacInjector {
         fn set_screen_size(&self, _w: u32, _h: u32) {
             // Encoder/hub size (capped 1920×1080) must not replace CGDisplayBounds.
@@ -2322,10 +2325,8 @@ mod tests {
         inj.clipboard_set_png(&padded);
         assert_eq!(inj.clipboard_get_png().as_deref(), Some(padded.as_slice()));
 
-        assert!(
-            CLIP_PNG_MAX >= 128 * 1024 * 1024,
-            "clipboard PNG must fit a 5K screenshot"
-        );
+        // const-asserted: clipboard PNG must fit a 5K screenshot.
+        const { assert!(CLIP_PNG_MAX >= 128 * 1024 * 1024) };
         assert!(png_fits(CLIP_PNG_MAX));
         assert!(!png_fits(CLIP_PNG_MAX + 1), "must not allocate-and-truncate");
         assert!(!png_fits(0));
@@ -2459,7 +2460,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        assert_eq!(display_for_ffmpeg_screen(0, &cg).unwrap().main, true);
+        assert!(display_for_ffmpeg_screen(0, &cg).unwrap().main);
         assert_eq!(display_for_ffmpeg_screen(1, &cg).unwrap().x, 1440);
         assert_eq!(display_for_ffmpeg_screen(1, &cg).unwrap().width, 1920);
 
@@ -2489,7 +2490,7 @@ mod tests {
             },
         ];
         assert_eq!(display_for_ffmpeg_screen(0, &with_hole).unwrap().width, 0);
-        assert_eq!(display_for_ffmpeg_screen(1, &with_hole).unwrap().main, true);
+        assert!(display_for_ffmpeg_screen(1, &with_hole).unwrap().main);
         assert_eq!(display_for_ffmpeg_screen(2, &with_hole).unwrap().x, 1920);
         let compacted: Vec<_> = with_hole
             .iter()
@@ -2525,8 +2526,8 @@ mod tests {
         ];
         assert_eq!(pick_display("4:", &ds).unwrap().x, 1440);
         assert_eq!(pick_display("4", &ds).unwrap().id, "4:");
-        assert_eq!(pick_display("", &ds).unwrap().main, true);
-        assert_eq!(pick_display("missing", &ds).unwrap().main, true);
+        assert!(pick_display("", &ds).unwrap().main);
+        assert!(pick_display("missing", &ds).unwrap().main);
     }
 
     #[test]

@@ -1,5 +1,8 @@
 //! Keep the host awake for remote access, and notice system wake.
 
+// See `perm.rs`: repeated `#[link]` is how multiple frameworks are linked.
+#![allow(clippy::duplicated_attributes)]
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 

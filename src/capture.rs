@@ -115,7 +115,32 @@ impl Capture {
                     }
                     Err(e) => {
                         tracing::warn!("capture: {e}; restarting");
-                        status.lock().error = format!("{e}; restarting");
+                        // `-allow_sw 1` means a hardware-VideoToolbox refusal shows up
+                        // here as "Invalid argument" and nothing else. Check the real
+                        // hardware path before reporting, so the host learns whether
+                        // the Mac is encoding in hardware or has silently fallen back.
+                        let hint = if sysname() == "Darwin"
+                            && cfg.encoder.mode != "mjpeg"
+                            && have_videotoolbox()
+                        {
+                            match crate::encoder::videotoolbox_hw_check() {
+                                Ok(()) => "hardware VideoToolbox session refused for this \
+                                           stream (bitrate or geometry?), falling back to \
+                                           software encoding"
+                                    .to_string(),
+                                Err(why) => format!(
+                                    "no hardware H.264 session on this Mac ({why}); encoding \
+                                     in software, which costs CPU and battery"
+                                ),
+                            }
+                        } else {
+                            String::new()
+                        };
+                        status.lock().error = if hint.is_empty() {
+                            format!("{e}; restarting")
+                        } else {
+                            format!("{e} ({hint}); restarting")
+                        };
                     }
                 }
                 status.lock().running = false;
@@ -349,8 +374,12 @@ async fn run_ffmpeg(
         .take()
         .ok_or_else(|| anyhow::anyhow!("no stdout"))?;
     let stderr = child.stderr.take();
+    // Last lines of ffmpeg's stderr, kept so a fatal error can say why it died
+    // instead of only that it did.
+    let tail: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     if let Some(mut err) = stderr {
         let status = status.clone();
+        let tail = tail.clone();
         tokio::spawn(async move {
             let mut buf = Vec::new();
             let mut tmp = [0u8; 4096];
@@ -364,6 +393,18 @@ async fn run_ffmpeg(
                             buf.drain(..buf.len() - 4096);
                         }
                         let text = String::from_utf8_lossy(&buf);
+                        {
+                            let mut t = tail.lock();
+                            t.clone_from(&text.to_string());
+                            // Keep only the tail: the useful line is always the last one.
+                            if t.len() > 600 {
+                                let cut = t.len() - 600;
+                                let cut = (cut..t.len())
+                                    .find(|i| t.is_char_boundary(*i))
+                                    .unwrap_or(t.len());
+                                t.drain(..cut);
+                            }
+                        }
                         if let Some(re) = &re {
                             if let Some(c) = re.captures(&text) {
                                 let mut st = status.lock();
@@ -383,7 +424,7 @@ async fn run_ffmpeg(
     if cfg.encoder.mode == "mjpeg" {
         let mut fr = MjpegFramer::new();
         loop {
-            let n = read_stdout(&mut stdout, &mut buf, got_data).await?;
+            let n = read_stdout(&mut stdout, &mut buf, got_data, &tail).await?;
             if n == 0 {
                 break;
             }
@@ -402,7 +443,7 @@ async fn run_ffmpeg(
     } else {
         let mut fr = Mp4Framer::new();
         loop {
-            let n = read_stdout(&mut stdout, &mut buf, got_data).await?;
+            let n = read_stdout(&mut stdout, &mut buf, got_data, &tail).await?;
             if n == 0 {
                 break;
             }
@@ -436,6 +477,7 @@ async fn read_stdout<R: tokio::io::AsyncRead + Unpin>(
     stdout: &mut R,
     buf: &mut [u8],
     got_data: bool,
+    tail: &Mutex<String>,
 ) -> anyhow::Result<usize> {
     let wait = if got_data {
         STALL_TIMEOUT
@@ -445,7 +487,25 @@ async fn read_stdout<R: tokio::io::AsyncRead + Unpin>(
     match tokio::time::timeout(wait, stdout.read(buf)).await {
         Ok(Ok(n)) => Ok(n),
         Ok(Err(e)) => Err(e.into()),
-        Err(_) => anyhow::bail!("ffmpeg stalled (no output for {wait:?})"),
+        Err(_) => {
+            let t = tail.lock();
+            let last: String = t
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .chars()
+                .take(200)
+                .collect();
+            drop(t);
+            if last.is_empty() {
+                anyhow::bail!("ffmpeg stalled (no output for {wait:?})");
+            }
+            if let Some(hint) = crate::encoder::capture_failure_hint(&last) {
+                anyhow::bail!("ffmpeg stalled (no output for {wait:?}): {last} - {hint}");
+            }
+            anyhow::bail!("ffmpeg stalled (no output for {wait:?}): {last}");
+        }
     }
 }
 

@@ -9,11 +9,10 @@ use tokio::process::Command;
 
 /// Decode the latest video unit to a ~960px JPEG, or passthrough if already JPEG.
 pub async fn encode_snapshot(init: Option<&[u8]>, latest: &Media) -> Option<Vec<u8>> {
-    if latest.kind == TYPE_JPEG || latest.kind == TYPE_SNAP {
-        if latest.data.starts_with(b"\xff\xd8") {
+    if (latest.kind == TYPE_JPEG || latest.kind == TYPE_SNAP)
+        && latest.data.starts_with(b"\xff\xd8") {
             return Some(latest.data.to_vec());
         }
-    }
     if latest.kind != TYPE_FRAG {
         return None;
     }

@@ -21,7 +21,7 @@ pub fn clamp_rate(rate: u32) -> u32 {
 }
 
 pub fn accept_pcm(pcm: Vec<u8>) -> Option<Vec<u8>> {
-    if pcm.len() < 2 || pcm.len() > VOICE_MAX || pcm.len() % 2 != 0 {
+    if pcm.len() < 2 || pcm.len() > VOICE_MAX || !pcm.len().is_multiple_of(2) {
         None
     } else {
         Some(pcm)
@@ -101,9 +101,12 @@ pub fn production_duck() -> Arc<dyn MicDuck> {
     }
 }
 
+/// One recorded buffer: (sample rate, PCM s16le).
+pub type VoiceTake = (u32, Vec<u8>);
+
 #[derive(Clone, Default)]
 pub struct FakeVoice {
-    pub takes: Arc<Mutex<Vec<(u32, Vec<u8>)>>>,
+    pub takes: Arc<Mutex<Vec<VoiceTake>>>,
 }
 
 impl FakeVoice {
@@ -263,6 +266,12 @@ impl PipeVoice {
     }
 }
 
+impl Default for PipeVoice {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PipeVoice {
     fn write_pcm(inner: &mut PipeInner, pcm: &[u8]) -> bool {
         inner
@@ -336,6 +345,12 @@ impl AfplayVoice {
             seq: AtomicU64::new(1),
             inflight: Arc::new(AtomicU32::new(0)),
         }
+    }
+}
+
+impl Default for AfplayVoice {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

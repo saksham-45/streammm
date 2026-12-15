@@ -1,5 +1,9 @@
 //! macOS TCC: Screen Recording and Accessibility. Tests never open System Settings.
 
+// Linking several frameworks means repeating `#[link(kind = "framework")]`
+// with different names; clippy reads the repeated `kind` as a duplicate.
+#![allow(clippy::duplicated_attributes)]
+
 pub fn privacy_pane_url(which: &str) -> Option<&'static str> {
     match which.trim().to_ascii_lowercase().as_str() {
         "screen" | "screencapture" | "capture" => Some(

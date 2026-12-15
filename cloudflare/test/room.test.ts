@@ -1,3 +1,4 @@
+import "./support/env";
 import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { isPublicEdge, tokenOk } from "../src/index";

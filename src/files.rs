@@ -1087,7 +1087,7 @@ impl FolderZip {
                 .ok_or_else(|| "file too large".to_string())?;
         }
         let cd_start = offset;
-        for (m, off) in self.members.iter().zip(offsets.into_iter()) {
+        for (m, off) in self.members.iter().zip(offsets) {
             write_central(w, m, off)?;
             offset = offset
                 .checked_add(46 + m.name.len() as u32)
@@ -1155,7 +1155,7 @@ fn collect_zip_tree(
         Err(_) => return Ok(()),
     };
     let mut ents: Vec<_> = rd.flatten().collect();
-    ents.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    ents.sort_by_key(|a| a.file_name());
     for ent in ents {
         *n += 1;
         if *n >= RM_MAX {

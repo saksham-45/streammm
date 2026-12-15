@@ -320,10 +320,8 @@ mod tests {
         assert!(joined.contains("mjpeg"));
         assert!(joined.contains("2:"));
         assert!(joined.contains("low_delay"));
-        assert!(
-            THUMB_FPS >= 10,
-            "inactive map tiles must feel live, not ~3s stills"
-        );
+        // const-asserted: inactive map tiles must feel live, not ~3s stills.
+        const { assert!(THUMB_FPS >= 10) };
     }
 
     #[test]

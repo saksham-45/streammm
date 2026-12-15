@@ -14,7 +14,11 @@ import {
 export type ConnRole = "publisher" | "viewer";
 
 export interface Env {
-  STREAM_ROOM: DurableObjectNamespace;
+  // `DurableObjectNamespace` is generic since workers-types 5.x; leaving the
+  // parameter off made every `env.STREAM_ROOM` argument an implicitly
+  // `undefined` stub, which is exactly the narrow-screen drift this type is
+  // here to prevent.
+  STREAM_ROOM: DurableObjectNamespace<StreamRoom>;
   STREAM_TOKEN?: string;
   EDGE_PUBLIC?: string;
   ALLOW_TEST_ROOMS?: string;

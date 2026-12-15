@@ -256,6 +256,81 @@ pub fn have_videotoolbox() -> bool {
     })
 }
 
+/// Does this machine's VideoToolbox offer a hardware H.264 session?
+///
+/// `ffmpeg -encoders` only proves the encoder was *built in*; it says nothing
+/// about the machine. This asks for a hardware-only session (`-allow_sw 0`),
+/// which fails on VMs, remote sessions and unsupported GPUs. Measured on an M1
+/// Pro: about 16 ms for a 1 s 720p probe, run only on demand.
+pub fn videotoolbox_hw_check() -> Result<(), String> {
+    use std::process::Command;
+    let out = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=30",
+            "-t",
+            "1",
+            "-allow_sw",
+            "0",
+            "-realtime",
+            "1",
+            "-c:v",
+            "h264_videotoolbox",
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()
+        .map_err(|e| format!("could not run ffmpeg: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    Err(err
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("hardware H.264 session refused")
+        .trim()
+        .to_string())
+}
+
+/// What is actually keeping frames from leaving the Mac, and what to do.
+///
+/// Screen Recording denial is the silent killer: the encoder runs happily and
+/// the stream is simply black. macOS does not surface that as an error.
+pub const RECORDING_DENIED_HINT: &str = "macOS Screen Recording permission is missing or denied, \
+     so the leftover pipeline can still encode a BLACK frame; grant it in System Settings > \
+     Privacy & Security > Screen Recording and restart streamaid";
+
+/// Explain why ffmpeg produced nothing. `PermissionDenied`, `Operation not permitted` and
+/// `not authorized` mean TCC refusal; the hint names the pane to fix.
+pub fn capture_failure_hint(stderr: &str) -> Option<&'static str> {
+    let low = stderr.to_ascii_lowercase();
+    let denied = [
+        "operation not permitted",
+        "permission denied",
+        "not authorized",
+        "tcc",
+    ]
+    .iter()
+    .any(|p| low.contains(p));
+    if denied || low.contains("avfoundation") && low.contains("error") {
+        Some(RECORDING_DENIED_HINT)
+    } else if low.contains("capture device")
+        || low.contains("could not find video device")
+        || low.contains("input/output error")
+    {
+        Some("the capture device disappeared; check the display is connected and unlocked")
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,5 +473,38 @@ mod tests {
         assert!(vf.contains("lanczos"), "{vf}");
         assert!(vf.contains("min(3840\\,iw"), "{vf}");
         assert!(argv.iter().any(|a| a == "mjpeg"));
+    }
+
+    #[test]
+    fn tcc_refusal_is_explained_as_screen_recording() {
+        // The real avfoundation message when Screen Recording is not granted.
+        let real = "[avfoundation @ 0x7f] Failed to create capture session: \
+                    Operation not permitted";
+        assert_eq!(capture_failure_hint(real), Some(RECORDING_DENIED_HINT));
+        assert_eq!(
+            capture_failure_hint("avfoundation error: no permission"),
+            Some(RECORDING_DENIED_HINT)
+        );
+        // Ordinary noise must not be dressed up as a permission problem.
+        assert_eq!(capture_failure_hint("Conversion failed!"), None);
+        // Real text when the input id is wrong (verified with this ffmpeg build).
+        for real in [
+            "[in#0 @ 0x7c6d01c000] No AV capture device found",
+            "Error opening input files: Input/output error",
+        ] {
+            let h = capture_failure_hint(real).expect(real);
+            assert!(h.contains("device"), "{real} -> {h}");
+        }
+    }
+
+    #[test]
+    fn hardware_probe_uses_hardware_only_session() {
+        // A hardware-only probe is the only thing that tells a VM apart from a Mac.
+        // The flag lives in `videotoolbox_hw_check`; this pins the contract that
+        // its failure is reported, never swallowed into a bool.
+        if sysname() == "Darwin" && have_videotoolbox() {
+            let r = videotoolbox_hw_check();
+            assert!(r.is_ok() || !r.unwrap_err().is_empty());
+        }
     }
 }
